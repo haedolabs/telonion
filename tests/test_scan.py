@@ -96,6 +96,16 @@ class PrivateWords(Box):
         wheres = [w for w, _ in self.read()['private']]
         self.assertTrue(any(w.endswith(' author') for w in wheres) and any(w.endswith(' committer') for w in wheres), wheres)
 
+    def test_message_keeps_its_declared_encoding_and_git_abbreviation(self):
+        self.words('café\n')
+        self.git(self.r, 'config', 'core.abbrev', '12')
+        message = os.path.join(self.box, 'message')
+        with open(message, 'wb') as f:
+            f.write('Notes from the café\n'.encode('iso-8859-1'))
+        self.git(self.r, '-c', 'i18n.commitEncoding=ISO-8859-1', 'commit', '--allow-empty', '-q', '-F', message)
+        short = self.git(self.r, 'rev-parse', '--short', 'HEAD').strip()
+        self.assertEqual(self.read()['private'], [(f'commit {short}', 'Notes from the [private]')])
+
     def test_nothing_found_is_shown_in_full(self):
         self.first_push()
         self.commit(self.r, {'zephyr-plan.md': 'the zephyr plan, with Pat\n'}, 'zephyr notes')
@@ -226,6 +236,19 @@ class NextCommit(Box):
         self.assertEqual(sorted(r['private']), [('a.txt:1', 'the [private] notes'), ('new file', '[private].md')])
         self.assertEqual((r['lines'], r['files']), (2, 2))
 
+    def test_carriage_returns_in_added_text_preserve_git_line_numbers(self):
+        self.words('zephyr\n^end row$\n')
+        self.stage(self.r, {'table.txt': 'first field\rzephyr\nend row\r\nnext zephyr'})
+        staged = self.read()
+        self.git(self.r, 'commit', '-qm', 'Table rows')
+        pushed = read_push(self.r, ['HEAD'], words=read_words(self.r))
+        for result, prefix in ((staged, ''), (pushed, self.head(self.r)[:7] + ' ')):
+            with self.subTest(prefix=prefix):
+                self.assertEqual((result['lines'], result['files']), (3, 1))
+                self.assertEqual(result['private'], [(prefix + 'table.txt:1', r'first field\r[private]'),
+                                                     (prefix + 'table.txt:2', '[private]'),
+                                                     (prefix + 'table.txt:3', 'next [private]')])
+
     def test_only_what_the_commit_adds(self):
         self.commit(self.r, {'a.txt': 'an old zephyr line\n'})
         with open(os.path.join(self.r, 'a.txt'), 'a') as f:
@@ -319,6 +342,21 @@ class Credentials(Box):
         for text in ('{token: ' + value + '}', 'token: ' + value + '}', 'API_KEY=' + value + '{x}'):
             with self.subTest(text=text):
                 self.assertEqual(credential_spans(text)[0], 'a literal given to a secret name')
+
+    def test_long_shell_option_assignments_are_checked_and_masked(self):
+        self.words('quokka\n')
+        value = 'made-up-' + 'value-1234'
+        commands = [(f'tool --password="{value}" quokka', 'tool [credential] [private]'),
+                    (f"tool --db-password='{value}'", 'tool [credential]'),
+                    (f'tool --api-token={value}', 'tool [credential]'),
+                    (f'tool "--password={value}"', 'tool "[credential]"')]
+        lines = [line for line, _ in commands] + [f'tool --profile={value}']
+        self.stage(self.r, {'run.sh': '\n'.join(lines) + '\n'})
+        self.git(self.r, 'commit', '-qm', 'Command options')
+        result = read_push(self.r, ['HEAD'], words=read_words(self.r))
+        self.assertEqual([excerpt for _, _, excerpt in result['credentials']], [expected for _, expected in commands])
+        self.assertEqual([excerpt for _, excerpt in result['private']], ['tool [credential] [private]'])
+        self.assertNotIn(value, repr(result))
 
     def test_a_token_key_or_secret_literal_holds_a_digit(self):
         for text in ('tokenHeader = "X-Extension-Token"', '"token": "/tmp/example.token",',

@@ -123,9 +123,8 @@ def _read_updates(repo, refs, remote, url, words, stops, notes):
         except GitError:
             stop = []
             notes.append('could not list the remote refs; the full outgoing history was read')
-    reading = read_push(repo, tips, stop, words, setting(repo, 'allowCode', both=True), tag_refs=(), ref_names=names)
-    if credits.on(repo):
-        reading['credits'] = credits.in_push(repo, tips, stop)
+    reading = read_push(repo, tips, stop, words, setting(repo, 'allowCode', both=True), tag_refs=(), ref_names=names,
+                        credit_check=credits.in_message if credits.on(repo) else None)
     reading['ref_updates'] = len(refs.splitlines())
     return reading
 

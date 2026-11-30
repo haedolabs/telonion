@@ -135,9 +135,8 @@ def cmd_check(a):
             stop = fetched(repo, remote)
             against = (f'what this checkout last fetched from {label(remote)}' if stop
                        else f'every commit {tip} reaches (nothing was fetched from {label(remote)})')
-        r = read_push(repo, [tip], stop, words, setting(repo, 'allowCode', both=True))
-        if credits.on(repo):
-            r['credits'] = credits.in_push(repo, [tip], stop)
+        r = read_push(repo, [tip], stop, words, setting(repo, 'allowCode', both=True),
+                      credit_check=credits.in_message if credits.on(repo) else None)
     except GitError as e:
         print(f'nothing read: {e}')
         return 2
@@ -403,7 +402,8 @@ def main(argv):
     p.add_argument('--version', action='version', version=f'{NAME} {VERSION}')
     sub = p.add_subparsers(dest='command', metavar='command')
     c = sub.add_parser('check', help='inspect a prepared directory, a live push, staged changes, or an offline estimate',
-                       epilog='With telonion.holdCredits true, commit and tag messages are read for credit lines too.')
+                       epilog='Credential assignments include --name=value shell options. With telonion.holdCredits '
+                              'true, commit and tag messages are read for credit lines too.')
     c.add_argument('-C', default='.', metavar='DIR', help='the repository supplying policy and approvals (default: here)')
     c.add_argument('--remote', help='the remote to preview (Git’s default on a live check without refspecs; else origin)')
     how = c.add_mutually_exclusive_group()

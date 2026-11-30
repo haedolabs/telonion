@@ -277,16 +277,16 @@ CREDENTIALS = [(what, re.compile(p, flags)) for what, p, flags in (   # fixed pr
 # An assignment is a candidate only when its complete name has a secret component. Splitting snake, kebab, dotted,
 # and capitalized or compact uppercase compound names catches client_secret, DB_PASSWORD, AWS_SECRET_ACCESS_KEY,
 # clientSecret, and CLIENTSECRET without treating ordinary words such as secretive or tokenizer as credentials.
-# Quoted JSON keys and unquoted values count. An unquoted value that opens a placeholder or a reference, such as
+# Quoted JSON keys, long shell option assignments, and unquoted values count. An unquoted reference, such as
 # {name} or ${name}, names where a value comes from and is not a literal. Under a token, key, or secret name, a
 # literal holds a digit, as a generated value does; one without, such as a header name, a path, or a variable, is
 # not one. Under a password name, any literal counts.
 _ASSIGNMENT = re.compile(r'''
     (?<![A-Za-z0-9_.-])
     (?:export\s+)?
-    (?P<quote>["\']?)(?P<name>[A-Za-z][A-Za-z0-9_.-]*)(?P=quote)
+    (?P<quote>["\']?)(?:--)?(?P<name>[A-Za-z][A-Za-z0-9_.-]*)(?P=quote)
     \s*[:=]\s*
-    (?P<value> "[^"\s]{12,}" | \'[^\'\s]{12,}\' | (?!\$?\{)[^"\'\s,;&}(]{12,}(?=$|\s|[,;&}#]) )
+    (?P<value> "[^"\s]{12,}" | \'[^\'\s]{12,}\' | (?!\$?\{)[^"\'\s,;&}(]{12,}(?=$|\s|[,;&}#"\']) )
 ''', re.I | re.X)
 
 
@@ -429,9 +429,11 @@ class _Reading:
     """What a reading finds, each hit once, with its place and its text masked. New files that run code on a host or
     on install are looked for only when `allow_code` is given (the paths a repository allows), as for a push."""
 
-    def __init__(self, words, allow_code=None):
+    def __init__(self, words, allow_code=None, credit_check=None):
         self.words, self.clean, self.seen = words, cleaner(words), set()
         self.allow_code = None if allow_code is None else list(allow_code)
+        self.credit_check = credit_check
+        self.credits = []
         self.private, self.credentials, self.code = [], [], []
 
     def look(self, where, text, key, credentials=True):
@@ -453,13 +455,21 @@ class _Reading:
             self.seen.add(('r', name))
             self.code.append((self.clean(where), _excerpt(self.clean(name))))
 
+    def look_message(self, where, body, key):
+        for line in body.split('\n'):
+            self.look(where, line, (*key, line))
+        if self.credit_check is not None:
+            self.credits.extend(self.credit_check(body, f'{self.clean(where)} message'))
+
 
 def _walk(patch, on_line, on_name):
     """A patch with raw lines, walked: on_line(sha, path, n, text) for each line it adds (n: the line's number in the
     new file), and on_name(sha, name) for each file it adds or renames. `sha` is the commit whose diff follows, from
     git diff-tree --stdin; '' for a diff that is not a commit's."""
     sha, path, n, old, new = '', '', 0, 0, 0
-    for line in patch.split('\n'):
+    # Git frames the patch with LF. A carriage return inside an added line is part of that same record.
+    for raw in io.BytesIO(patch):
+        line = raw.removesuffix(b'\n').removesuffix(b'\r').decode('utf-8', 'replace')
         if old > 0 or new > 0:                     # inside a hunk, whose header counts its lines: none is a header
             if line.startswith('+'):
                 new -= 1
@@ -493,6 +503,47 @@ OPAQUE_NAME = re.compile(r'\.(?:pdf|docx?|xlsx?|pptx?|od[pts]|zip|gz|7z|png|jpe?
 _LFS_VERSIONS = (b'version https://git-lfs.github.com/spec/v1', b'version https://hawser.github.com/spec/v1')
 
 
+def _batch_objects(repo, oids, kind):
+    """Read each requested object by its byte count, checking its identity, type, and record boundary."""
+    if not oids:
+        return
+    request = ''.join(oid + '\n' for oid in oids).encode('ascii')
+    data = io.BytesIO(git(repo, 'cat-file', '--batch', binary=True, stdin=request))
+    for oid in oids:
+        fields = data.readline().split()
+        if len(fields) != 3 or fields[:2] != [oid.encode('ascii'), kind.encode('ascii')] or not fields[2].isdigit():
+            raise GitError(f'a {kind} object could not be read')
+        size = int(fields[2])
+        body = data.read(size)
+        if len(body) != size or data.read(1) != b'\n':
+            raise GitError(f'a {kind} object was not read in full')
+        yield oid, body
+    if data.read(1):
+        raise GitError('unexpected data after the requested Git objects')
+
+
+def commit_records(repo, shas):
+    """Let Git format identities and abbreviations. Read the message from the original object, in its encoding."""
+    if not shas:
+        return
+    fmt = '%H%x00%h%x00%an <%ae>%x00%cn <%ce>%x00%e'
+    fields = git(repo, 'log', '--stdin', '--no-walk=unsorted', '--no-show-signature', '--encoding=UTF-8', '-z',
+                 f'--format={fmt}', stdin=''.join(sha + '\n' for sha in shas)).split('\0')
+    if len(fields) != 5 * len(shas) + 1 or fields[-1]:
+        raise GitError('the commit headers could not be read')
+    for index, (oid, raw) in enumerate(_batch_objects(repo, shas, 'commit')):
+        start = index * 5
+        full, short, author, committer, encoding = fields[start:start + 5]
+        _, separator, message = raw.partition(b'\n\n')
+        if full != oid or not short or not oid.startswith(short) or not separator:
+            raise GitError('a commit could not be read')
+        try:
+            body = message.decode(encoding or 'utf-8', 'replace')
+        except (LookupError, ValueError):
+            raise GitError('a commit message could not be decoded') from None
+        yield oid, short, author, committer, body.replace('\r\n', '\n').replace('\r', '\n')
+
+
 def lfs_pointers(repo, blobs):
     """Recognize the pointer in the committed blob, even on a rename or a change only to its object ID."""
     if not blobs:
@@ -506,20 +557,8 @@ def lfs_pointers(repo, blobs):
             raise GitError('a changed file could not be read')
         if len(_LFS_VERSIONS[0]) <= int(fields[2]) <= 1024:
             small.append(fields[0])
-    if not small:
-        return set()
-    data = io.BytesIO(git(repo, 'cat-file', '--batch', binary=True, stdin=('\n'.join(small) + '\n').encode('ascii')))
-    pointers = set()
-    for oid in small:
-        fields = data.readline().split()
-        if len(fields) != 3 or fields[:2] != [oid.encode('ascii'), b'blob'] or not fields[2].isdigit():
-            raise GitError('a changed file could not be read')
-        body = data.read(int(fields[2]))
-        if data.read(1) != b'\n':
-            raise GitError('a changed file was not read in full')
-        if body.partition(b'\n')[0].rstrip(b'\r') in _LFS_VERSIONS:
-            pointers.add(oid)
-    return pointers
+    return {oid for oid, body in _batch_objects(repo, small, 'blob')
+            if body.partition(b'\n')[0].rstrip(b'\r') in _LFS_VERSIONS}
 
 
 def file_versions(repo, feed, clean):
@@ -563,11 +602,13 @@ def file_versions(repo, feed, clean):
     return opaque
 
 
-def _outgoing_tags(repo, tips, found):
-    """Read actual tag objects, including a tag sent under a different ref, or a tag of another tag."""
+def tag_records(repo, tips):
+    """Yield the ID, name, tagger, and message of each actual tag object, including a tag of another tag."""
     seen = set()
     for tip in tips:
         oid = tip
+        if not OBJECT_ID.fullmatch(oid):           # an offline tip can name a tag also selected by its object ID
+            oid = git(repo, 'rev-parse', '--verify', '--end-of-options', tip).strip()
         while oid not in seen:
             seen.add(oid)
             kind = git(repo, 'cat-file', '-t', oid).strip()
@@ -579,26 +620,23 @@ def _outgoing_tags(repo, tips, found):
             fields = dict(line.split(' ', 1) for line in headers.splitlines() if ' ' in line)
             if not OBJECT_ID.fullmatch(fields.get('object', '')) or 'tag' not in fields:
                 raise GitError('a tag could not be read')
-            name = fields['tag']
-            found.look(f'tag {name}', name, ('tag name', oid))
-            found.look(f'tag {name} tagger', fields.get('tagger', ''), ('tagger', oid))
-            for line in body.split('\n'):
-                found.look(f'tag {name}', line, ('tag', oid, line))
+            yield oid, fields['tag'], fields.get('tagger', ''), body
             oid = fields['object']
 
 
-def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref_names=()):
+def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref_names=(), *, credit_check=None):
     """What a push of `tips` makes public beyond the commits under `stop`, read against `words` (a Words, or None when
     there is no list) and the credential formats.
 
     Each commit is read on its own: the lines it adds (a merge's, against each parent), the names of the files it adds
     or renames, its message, its author and committer, and the tag objects actually proposed. In an offline estimate
     (`tag_refs=None`), include the annotated tags that might follow these commits. `ref_names` are destination refs.
+    When supplied, `credit_check` reads those same messages and its findings are returned in `credits`.
 
     -> {commits, lines, files, private: [(where, excerpt)], credentials: [(where, what, excerpt)],
         code: [(where, name)], opaque: [(masked path, version fingerprint, commit, kind)]}. Git errors stop the read."""
     tips = list(tips)
-    found, out, names = _Reading(words, allow_code), dict(commits=0, lines=0, files=0), set()
+    found, out, names = _Reading(words, allow_code, credit_check), dict(commits=0, lines=0, files=0), set()
 
     def added(sha, path, n, text):
         out['lines'] += 1
@@ -613,18 +651,13 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
     shas = commits(repo, tips, stop)
     feed = ''.join(s + '\n' for s in shas)
     if shas:
-        _walk(git(repo, 'diff-tree', '--stdin', '-m', '-r', '--root', *_DIFF, stdin=feed), added, named)
-        log = git(repo, 'log', '--stdin', '--no-walk=unsorted', '--no-show-signature',
-                  '--format=%h%x00%an <%ae>%x00%cn <%ce>%x00%B%x1e', stdin=feed)
-        for rec in log.split('\x1e'):
-            if '\x00' not in rec:
-                continue
-            short, author, committer, body = (rec.lstrip('\n').split('\x00', 3) + ['', '', ''])[:4]
+        _walk(git(repo, 'diff-tree', '--stdin', '-m', '-r', '--root', *_DIFF, binary=True, stdin=feed.encode('ascii')),
+              added, named)
+        for oid, short, author, committer, body in commit_records(repo, shas):
             out['commits'] += 1
             found.look(f'commit {short} author', author, ('author', author), credentials=False)
             found.look(f'commit {short} committer', committer, ('committer', committer), credentials=False)
-            for line in body.split('\n'):
-                found.look(f'commit {short}', line, ('message', short, line))
+            found.look_message(f'commit {short}', body, ('message', oid))
     tag_tips = tips + list(tag_refs or ())
     if tag_refs is None and shas:                   # an offline estimate includes tags that might follow these commits
         sent = set(shas)
@@ -633,9 +666,14 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
             oid, _, target = line.partition('\t')
             if target in sent:
                 tag_tips.append(oid)
-    _outgoing_tags(repo, tag_tips, found)
+    for oid, name, tagger, body in tag_records(repo, tag_tips):
+        found.look(f'tag {name}', name, ('tag name', oid))
+        found.look(f'tag {name} tagger', tagger, ('tagger', oid))
+        found.look_message(f'tag {name}', body, ('tag', oid))
     for ref in ref_names:
         found.look('ref on the remote', ref, ('ref', ref))
+    if credit_check is not None:
+        out['credits'] = found.credits
     return dict(out, private=found.private, credentials=found.credentials, code=found.code,
                 opaque=file_versions(repo, feed, found.clean) if shas else [])
 
@@ -670,7 +708,7 @@ def read_commit(repo, words=None, staged=True, message=None):
             base = git(repo, 'rev-parse', '--verify', '-q', 'HEAD^{commit}').strip()
         except GitError:                           # no commit yet: what is staged is read against nothing
             base = git(repo, 'hash-object', '-t', 'tree', '--stdin', stdin='').strip()
-        _walk(git(repo, 'diff-index', '--cached', *_DIFF, base), added, named)
+        _walk(git(repo, 'diff-index', '--cached', *_DIFF, base, binary=True), added, named)
         for who in ('author', 'committer'):
             ident = _IDENT_DATE.sub('', git(repo, 'var', f'GIT_{who.upper()}_IDENT').strip())
             found.look(who, ident, (who, ident), credentials=False)

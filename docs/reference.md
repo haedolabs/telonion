@@ -11,6 +11,8 @@ Every commit the remote does not hold yet, each on its own:
 
 A word that a later commit removed is still in the commit that added it, so it still stops the push. The hook asks the remote what it holds at push time (`git ls-remote`), so a remote that was deleted and made again empty is read as empty. If the remote cannot be asked, the hook reads the pushed history in full. Git replacement refs never substitute a different object for inspection.
 
+An embedded carriage return does not end an added Git line. Telonion reads the complete stored commit message by its byte count, in its declared encoding or UTF-8. A short object read stops the check.
+
 Before each commit, what that commit adds: the lines it adds, as staged (`git commit -a` and `git commit <file>` included), the names of the files it adds or renames, its author and committer, and its message as git will keep it. With default cleanup and an editor, git drops the message's comment lines and everything below its scissors line, and so does the check. Explicit `verbatim`, `whitespace`, and `strip` cleanup keep text below that line; `scissors` removes it.
 
 ## Preview
@@ -93,7 +95,7 @@ Each Git receipt is a separate JSON file (mode `0600`) in the common Git directo
 ## What stops a push
 
 - A word or pattern from your private list: names, places, account numbers, or anything else that must stay private.
-- A credential in one of these fixed formats: GitHub, AWS, Slack, Anthropic, OpenAI, Google, Stripe, npm, and Hugging Face tokens and keys, private key blocks, and a quoted or unquoted long literal given to a name like `password`, `client_secret`, or `AWS_SECRET_ACCESS_KEY`, including a JSON key. Under a token, key, or secret name, the literal holds a digit, as a generated value does; a header name, a path, a variable, or a `{…}` or `${…}` placeholder is not one. Under a password name, any long literal counts.
+- A credential in one of these fixed formats: GitHub, AWS, Slack, Anthropic, OpenAI, Google, Stripe, npm, and Hugging Face tokens and keys, private key blocks, and a quoted or unquoted long literal given to a name like `password`, `client_secret`, or `AWS_SECRET_ACCESS_KEY`. JSON keys and `--name=value` shell options count. Under a token, key, or secret name, the literal holds a digit, as a generated value does; a header name, a path, a variable, or a `{…}` or `${…}` placeholder is not one. Under a password name, any long literal counts.
 - A file that holds keys by its name: `.env`, `id_ed25519`, `*.pem`, `credentials.json`, and others.
 - A new file that makes code run on a hosting service or on install, such as a GitHub workflow, `package.json`, `setup.py`, `pyproject.toml`, or a `Makefile`, unless the repository lists it: `git config --add telonion.allowCode pyproject.toml`.
 - A push that rewrites or deletes a branch on the remote, or lands on a remote commit this checkout has never seen. `TELONION_ALLOW_REWRITE=1` lets one through on purpose, and `git config telonion.allowRewrite true` turns the rule off for a repository.

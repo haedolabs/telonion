@@ -7,7 +7,7 @@ assistant's name needs no list; a repository with people as co-authors leaves th
 """
 import re
 
-from .scan import commits, git, setting
+from .scan import commit_records, commits, setting, tag_records
 
 CREDIT = re.compile(r'^[^\w\n]*(?:co-authored-by\s*:|assisted[-\s]by\s*:|generated[-\s]+(?:with|by)\b)', re.I)
 
@@ -28,26 +28,11 @@ def in_message(text, where='commit message'):
 
 
 def in_push(repo, tips, stop=()):
-    """[(where, what)] for each credit line in the messages a push of `tips` sends beyond `stop`: every commit's, and
-    every tag object's among the tips (a tag of a tag too). Git errors propagate: never a clean reading."""
+    """Read just the messages of the outgoing commits and the tag objects among the supplied tips."""
+    tips = list(tips)
     found = []
-    shas = commits(repo, tips, stop)
-    if shas:
-        log = git(repo, 'log', '--stdin', '--no-walk=unsorted', '--no-show-signature', '--format=%h%x00%B%x1e',
-                  stdin=''.join(s + '\n' for s in shas))
-        for rec in log.split('\x1e'):
-            if '\x00' in rec:
-                short, body = rec.lstrip('\n').split('\x00', 1)
-                found += in_message(body, f'commit {short} message')
-    seen = set()
-    for tip in tips:
-        oid = tip
-        while oid and oid not in seen:
-            seen.add(oid)
-            if git(repo, 'cat-file', '-t', oid).strip() != 'tag':
-                break
-            headers, _, body = git(repo, 'cat-file', 'tag', oid).partition('\n\n')
-            fields = dict(line.split(' ', 1) for line in headers.splitlines() if ' ' in line)
-            found += in_message(body, f"tag {fields.get('tag', oid[:7])} message")
-            oid = fields.get('object', '')
+    for _, short, _, _, body in commit_records(repo, commits(repo, tips, stop)):
+        found.extend(in_message(body, f'commit {short} message'))
+    for _, name, _, body in tag_records(repo, tips):
+        found.extend(in_message(body, f'tag {name} message'))
     return found

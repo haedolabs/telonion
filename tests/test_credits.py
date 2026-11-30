@@ -78,6 +78,16 @@ class Push(Box):
         self.assertEqual(code, 1, out)
         self.assertIn('tag v1 message line 3: a "Generated" line credits an assistant', out)
 
+    def test_message_only_reader_uses_the_complete_commit_and_explicit_tag(self):
+        self.git(self.r, 'commit', '--allow-empty', '-qm', f'Table\x1enotes\n\n{CO}')
+        sha = self.head(self.r)
+        self.git(self.r, 'tag', '-a', 'notes', '-m', f'Release\n\n{CO}', sha)
+        tag = self.head(self.r, 'refs/tags/notes')
+        commit_line = (f'commit {sha[:7]} message line 3', 'a Co-Authored-By line')
+        self.assertEqual(credits.in_push(self.r, [sha], [self.base]), [commit_line])
+        self.assertEqual(credits.in_push(self.r, [tag], [self.base]),
+                         [commit_line, ('tag notes message line 3', 'a Co-Authored-By line')])
+
     def test_what_the_remote_holds_is_not_read_again(self):
         self.git(self.r, 'config', 'telonion.holdCredits', 'true')
         old = self.credited()
@@ -120,6 +130,19 @@ class Commit(Box):
 class Check(Box):
     def run_command(self, *args):
         return subprocess.run([sys.executable, BIN, *args], capture_output=True, text=True, cwd=self.box)
+
+    def test_credits_use_the_tags_selected_by_the_message_reader(self):
+        self.words('zephyr\n')
+        r = self.repo()
+        self.commit(r, {'notes.txt': 'release\n'})
+        self.git(r, 'config', 'telonion.holdCredits', 'true')
+        self.git(r, 'tag', '-a', 'v1', '-m', f'Release notes\n\n{CO}')
+        for tip in ('main', 'v1'):
+            with self.subTest(tip=tip):
+                result = self.run_command('check', '--all', '-C', r, tip)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('credit lines: 1', result.stdout)
+                self.assertIn('tag v1 message line 3: a Co-Authored-By line', result.stdout)
 
     def test_an_offline_estimate_and_a_staged_message(self):
         self.words('zephyr\n')

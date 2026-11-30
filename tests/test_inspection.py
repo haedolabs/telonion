@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from _helpers import BIN, TOKEN, Box
 from telonion import hook
-from telonion.scan import ZERO, read_push, read_words
+from telonion.scan import ZERO, GitError, git, read_push, read_words
 
 
 class Inspection(Box):
@@ -82,6 +82,33 @@ class Inspection(Box):
         self.assertIn('[private]', p.stdout + p.stderr)
         self.assertNotIn('quokka', p.stdout + p.stderr)
         self.assertEqual(self.git(self.r, 'ls-remote', 'origin'), '')
+
+    def test_complete_stored_message_reaches_each_push_check(self):
+        self.git(self.r, 'config', 'telonion.holdCredits', 'true')
+        self.git(self.r, 'config', 'core.abbrev', '12')
+        message = 'Table notes\n\nRésumé\x1eAppendix\nquokka footer\nAssisted-by: Test fixture'
+        self.git(self.r, 'commit', '--allow-empty', '-qm', message)
+        short = self.git(self.r, 'rev-parse', '--short', 'HEAD').strip()
+        self.git(self.r, 'commit', '--allow-empty', '-qm', 'Later notes')
+        self.assertTrue(hook.install(self.r, update=True)[0])
+        for p in (self.command('check', '--all'), self.live('main'), self.push('main')):
+            with self.subTest(command=p.args):
+                self.assertNotEqual(p.returncode, 0)
+                output = p.stdout + p.stderr
+                self.assertIn(f'commit {short}: [private] footer', output)
+                self.assertIn(f'commit {short} message line 5: an Assisted-by line', output)
+                self.assertNotIn('quokka', output)
+        self.assertEqual(self.git(self.r, 'ls-remote', 'origin'), '')
+
+    def test_incomplete_commit_object_stops_the_read(self):
+        def short_read(repo, *args, **kwargs):
+            data = git(repo, *args, **kwargs)
+            if args == ('cat-file', '--batch'):
+                return data[:-2]
+            return data
+
+        with patch('telonion.scan.git', short_read), self.assertRaises(GitError):
+            read_push(self.r, [self.base])
 
     def test_preview_and_hook_read_only_outgoing_tags(self):
         self.git(self.r, 'tag', '-a', 'v1', '-m', 'quokka')

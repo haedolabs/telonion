@@ -23,6 +23,20 @@ Before a commit, the pre-commit hook checks the staged additions (`git commit -a
 
 `telonion check [TIP]` is an offline estimate against the last fetch from `--remote` (default `origin`). `check --all [TIP]` reads all history reachable from that tip. Both include local tags that might follow the commits. Neither grants destination or file approval. `check --staged` reads the index; `-m MESSAGE` or `-F FILE` adds a message to that check.
 
+## Repository window and Local Models Hub
+
+`telonion gui -C REPO` opens a read-only **Blocked** and **Permitted** view at `http://127.0.0.1:31337/`. `--no-open` prints the address. `--port PORT` selects another port; `--port 0` asks for a free one.
+
+Reloading reads the configured content rules, exceptions, and destination approvals. Private-word patterns, word-list exceptions, exact directory exceptions, and hash-bound approvals appear as counts. Allowed code paths and remote names are masked. A changed, missing, or withdrawn endpoint appears under **Blocked**. An unreadable policy shows **Policy unavailable**. A permission applies only to its own rule. The page does not inspect a proposed push, show past decisions, or contact a remote; use `telonion check` for an inspection. One-push environment overrides apply to the push that receives them.
+
+On macOS, **Reveal terms** appears when the lists contain private-word patterns or `allow:` exceptions. After Touch ID or the Mac account password, Telonion brings its read-only window forward. If the browser keeps keyboard focus, select the Telonion window. Only the focused window shows terms from the current main, repository, and included lists. Recognized credentials and endpoint addresses stay masked. `publish-exact:` values and file approvals stay count-only. Switching away from the displayed terms, locking the Mac, or reaching 60 seconds after authentication closes the window.
+
+The first reveal after the GUI starts builds the viewer with Apple’s Command Line Tools. After authentication, Telonion rereads the policy and passes the terms through a private pipe only if the read completes. The browser, hub, and logs receive no list entries. The source lists retain their normal file permissions.
+
+`telonion extension install -C REPO [--port PORT]` registers that worktree and a fixed port (default `31337`) with Local Models Hub. Choose **Start** in the dashboard or menu-bar app, then open **Telonion™**. The menu links to both sections without reading or receiving the policy. `telonion extension stop -C REPO [--port PORT]` stops that window and keeps its registration. For a foreground GUI, Ctrl-C also stops it.
+
+The version 1 manifest is `extensions/telonion.json` in the hub’s state folder (`~/Library/Application Support/LocalModels`, or `$LOCALMODELS_STATE`). Starting from the hub uses its environment; a repository `telonion.words` setting selects the same list across launchers. `localmodels ext check` verifies the manifest and running menu. `telonion extension remove` unregisters the window. To change repositories or ports, stop the window, remove the registration, and install it with the new settings.
+
 ## Destination and file approvals
 
 | Command | Effect in this repository |

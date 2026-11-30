@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 from . import NAME, count, credits, fingerprint, listed, short_path
-from .destinations import destinations, endpoint, label, named_endpoint
+from .destinations import approved_files, destinations, endpoint, label, named_endpoint
 from .receipts import inspection_record, save_receipt
 from .scan import (OBJECT_ID, OLD, GitError, ListError, advertised, cleaner, config, env, own_words_path, present,
                    read_commit, read_push, read_words, setting, words_path)
@@ -133,7 +133,7 @@ def _check_files(repo, r, name, key, mode, stops, notes):
     if not opaque:
         return
     notes.append(f"{count(len(opaque), 'file version')} checked by name only")
-    approvals = set(config(repo, 'telonion.approvedFile', '--local')) if mode == 'release' else set()
+    approvals = approved_files(repo) if mode == 'release' else set()
     approved = 0
     for path, version, sha, kind in opaque:
         if kind == 'LFS' and mode:

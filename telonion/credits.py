@@ -12,8 +12,8 @@ from .scan import commit_records, commits, setting, tag_records
 CREDIT = re.compile(r'^[^\w\n]*(?:co-authored-by\s*:|assisted[-\s]by\s*:|generated[-\s]+(?:with|by)\b)', re.I)
 
 
-def on(repo):
-    return setting(repo, 'holdCredits', '--type=bool')[-1:] == ['true']
+def on(repo, git_env=None):
+    return setting(repo, 'holdCredits', '--type=bool', git_env=git_env)[-1:] == ['true']
 
 
 def _kind(line):

@@ -1,0 +1,41 @@
+@font-face {
+  font-family: "Libre Franklin"; src: url("/regular.woff2") format("woff2"); font-weight: 400; font-display: swap;
+}
+@font-face {
+  font-family: "Libre Franklin"; src: url("/medium.woff2") format("woff2"); font-weight: 500; font-display: swap;
+}
+:root {
+  color-scheme: dark;
+  --ink: #ece7df; --muted: #aaa49c; --line: #393733; --link: #3879e4;
+  font: 400 1rem/1.5 "Libre Franklin", system-ui, sans-serif;
+  background: #111110; color: var(--ink);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(54rem, 100%); margin: auto; padding: 3rem 1.5rem 2rem; overflow-wrap: anywhere; }
+.brand { display: flex; align-items: center; gap: 1rem; margin-bottom: 2rem; }
+h1, h2 { font-weight: 500; line-height: 1.2; }
+h1 { margin: 0 0 .5rem; font-size: clamp(1.65rem, 4vw, 2.25rem); }
+header p { margin: 0; color: var(--muted); }
+.rules { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem; margin: 2rem 0; }
+section, footer { border-top: 1px solid var(--line); padding-top: 1rem; }
+h2 { margin: 0 0 1rem; font-size: 1.25rem; }
+ul { margin: 0; padding-left: 1.15rem; }
+li { padding-left: .15rem; margin-bottom: .65rem; }
+li::marker { color: var(--muted); }
+.rules > p { grid-column: 1 / -1; }
+form { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin: 0 0 2rem; }
+form span { color: var(--muted); font-size: .875rem; }
+button {
+  font: inherit; color: var(--ink); background: transparent; border: 1px solid var(--muted);
+  padding: .4rem .85rem; border-radius: .3rem; cursor: pointer;
+}
+button:hover { border-color: var(--ink); }
+footer { font-size: .875rem; }
+footer p { margin: 0 0 .65rem; color: var(--muted); }
+footer a { color: var(--link); text-underline-offset: .2em; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; }
+@media (max-width: 38rem) {
+  main { padding: 1.5rem 1rem; }
+  .rules { grid-template-columns: 1fr; gap: 1.5rem; }
+}

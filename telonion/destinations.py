@@ -13,20 +13,20 @@ def label(name):
     return name if _NAME.fullmatch(name) else 'the destination'
 
 
-def endpoint(repo, url):
+def endpoint(repo, url, git_env=None):
     # Keep distinct transports, users, ports, queries, and paths distinct. Never render this input.
     if not url or '\n' in url or '\r' in url:
         raise GitError('the push endpoint could not be identified')
     if ':' not in url.split('/')[0]:               # a local path, relative to Git's working directory
         if not os.path.isabs(url):
-            url = os.path.join(repository_root(repo), url)
+            url = os.path.join(repository_root(repo, git_env), url)
         url = os.path.realpath(url)
     return fingerprint(url)
 
 
-def destinations(repo):
+def destinations(repo, git_env=None):
     result = {}
-    for value in config(repo, 'telonion.destination', '--local'):
+    for value in config(repo, 'telonion.destination', '--local', git_env=git_env):
         fields = value.split()
         if (len(fields) != 3 or not _NAME.fullmatch(fields[0]) or fields[1] not in ('allow', 'release', 'removed')
                 or not _HASH.fullmatch(fields[2]) or fields[0] in result):
@@ -35,13 +35,13 @@ def destinations(repo):
     return result
 
 
-def named_endpoint(repo, name):
+def named_endpoint(repo, name, git_env=None):
     if not _NAME.fullmatch(name):
         raise GitError('use a configured remote name')
-    urls = git(repo, 'remote', 'get-url', '--push', '--all', '--', name).splitlines()
+    urls = git(repo, 'remote', 'get-url', '--push', '--all', '--', name, env=git_env).splitlines()
     if len(urls) != 1:
         raise GitError('use a remote with one push URL; give each endpoint its own remote name')
-    return endpoint(repo, urls[0])
+    return endpoint(repo, urls[0], git_env)
 
 
 def set_destination(repo, name, mode):
@@ -76,17 +76,26 @@ def approve_file(repo, name, path, revision, remove=False):
         git(repo, 'config', '--local', '--replace-all', 'telonion.approvedFile', identity, '^' + identity + '$')
 
 
-def describe_destinations(repo):
-    descriptions = []
-    for name, (mode, key) in destinations(repo).items():
+def destination_states(repo, git_env=None):
+    states = {}
+    for name, (mode, key) in destinations(repo, git_env).items():
         if mode != 'removed':
             try:
-                if named_endpoint(repo, name) != key:
+                if named_endpoint(repo, name, git_env) != key:
                     mode = 'endpoint changed'
             except GitError:
                 mode = 'endpoint unavailable'
-        descriptions.append(f'{name} ({mode})')
-    return ', '.join(descriptions)
+        states[name] = mode
+    return states
+
+
+def describe_destinations(repo):
+    return ', '.join(f'{name} ({mode})' for name, mode in destination_states(repo).items())
+
+
+def approved_files(repo, git_env=None):
+    return {value for value in config(repo, 'telonion.approvedFile', '--local', git_env=git_env)
+            if _HASH.fullmatch(value)}
 
 
 # Direct-publish approvals live in separate local settings. The Git hook never consults them.

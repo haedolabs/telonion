@@ -4,6 +4,7 @@ import os
 
 NAME = 'Telonion'
 VERSION = '0.5.0'
+GUI_PORT = 31337
 
 
 def fingerprint(*parts):

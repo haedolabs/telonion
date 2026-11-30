@@ -84,6 +84,10 @@ def _home_config(*parts):
 
 # The private word list.
 
+_PRIVATE_KEY_LABEL = r'(?:[A-Z]+ )*PRIVATE KEY-----'
+_KEY_BOUNDARY = re.compile(r'-----(BEGIN|END) ' + _PRIVATE_KEY_LABEL)
+
+
 def repository_root(repo, git_env=None):
     bare = git(repo, 'rev-parse', '--is-bare-repository', env=git_env).strip() == 'true'
     root = git(repo, 'rev-parse', '--absolute-git-dir' if bare else '--show-toplevel', binary=True, env=git_env)
@@ -152,13 +156,14 @@ class Words:
         self.publish_exact = frozenset(publish_exact)
 
     @classmethod
-    def read(cls, path, label=None, *, repository=False):
+    def read(cls, path, label=None, *, repository=False, on_pattern=None):
         """The list at `path` with the files it includes, or None when no file is there. A list that is there and
         cannot be read raises OSError, and so does an include whose file is not there or cannot be read (ListError):
         no part of a list that exists is skipped.
 
         An include's path starts from ~ or from the folder of the list that names it. An included file is read under
-        the same rules, its own includes too, and once however many lines name it."""
+        the same rules, its own includes too, and once however many lines name it. The native viewer's optional
+        on_pattern receives each pattern as written, with private key blocks masked, never other directives."""
         try:
             lines = _lines(path)
         except FileNotFoundError:
@@ -167,7 +172,19 @@ class Words:
         publish_exact = set()
 
         def take(lines, folder, at, depth):
+            inside_key = False  # track physical lines separately in each list, including comments
+
+            def add_pattern(target, text):
+                target.append(_pattern(text))
+                if on_pattern is not None:
+                    on_pattern('permitted' if target is allows else 'blocked', '[credential]' if key_line else text)
+
             for n, line in enumerate(lines, 1):
+                key_line = inside_key
+                if on_pattern is not None and 'PRIVATE KEY-----' in line:
+                    for fence in _KEY_BOUNDARY.finditer(line):
+                        key_line = True
+                        inside_key = fence[1] == 'BEGIN'
                 line = line.strip()
                 if not line or line.startswith('#'):
                     continue
@@ -175,7 +192,7 @@ class Words:
                 directive = prefix.lower() if colon else ''
                 if directive == 'allow':
                     if value.strip():
-                        allows.append(_pattern(value.strip()))
+                        add_pattern(allows, value.strip())
                         if depth:
                             given[1] += 1
                 elif directive == 'include':
@@ -188,7 +205,7 @@ class Words:
                         given[1] += 1
                     publish_exact.add(text)
                 else:
-                    words.append(_pattern(line))
+                    add_pattern(words, line)
                     if depth:
                         given[0] += 1
 
@@ -245,16 +262,16 @@ def _own_list(common):
     return old if not os.path.lexists(new) and os.path.lexists(old) else new
 
 
-def read_words(repo='.', *, common=None, git_env=None):
+def read_words(repo='.', *, common=None, git_env=None, on_pattern=None):
     """The main list (words_path) and the repository's own (own_words_path), read as one, or None when neither
     exists. A list that exists and cannot be read raises OSError: a list that exists is never skipped."""
     selected = _selected_words(repo, git_env)
     path = selected if selected is not None else _home_config('words.txt')
-    main = Words.read(path, 'main word list')
+    main = Words.read(path, 'main word list', on_pattern=on_pattern)
     if main is None and (selected is not None or os.path.lexists(path)):
         raise ListError('the configured word list is missing')
     own_path = _own_list(common) if common is not None else own_words_path(repo)
-    own = Words.read(own_path, 'repository word list', repository=True) if own_path else None
+    own = Words.read(own_path, 'repository word list', repository=True, on_pattern=on_pattern) if own_path else None
     if own is None and own_path and os.path.lexists(own_path):
         raise ListError("the repository's word list could not be read")
     if main is None or own is None:
@@ -268,7 +285,7 @@ CREDENTIALS = [(what, re.compile(p, flags)) for what, p, flags in (   # fixed pr
     ('a GitHub token', r'\bgh[pousr]_[A-Za-z0-9]{36,}', 0),
     ('a GitHub token', r'\bgithub_pat_[A-Za-z0-9_]{60,}', 0),
     ('an AWS access key id', r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b', 0),
-    ('a private key', r'-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----', 0),
+    ('a private key', r'-----BEGIN ' + _PRIVATE_KEY_LABEL, 0),
     ('a Slack token', r'\bxox[abposr]-[A-Za-z0-9-]{10,}', 0),
     ('a Slack webhook', r'https://hooks\.slack\.com/services/T[A-Za-z0-9/]+', 0),
     ('an Anthropic API key', r'\bsk-ant-[A-Za-z0-9_-]{20,}', 0),

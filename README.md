@@ -19,7 +19,7 @@ A telonion was a customs post where goods were checked before they passed.
 
 ## Install
 
-Needs Python 3.9 or later and git 2.31 or later. No other software.
+Needs Python 3.9 or later and git 2.31 or later. The optional macOS term viewer also uses Apple’s Command Line Tools.
 
 ```bash
 bin/telonion words --init            # make the word list, then add your words
@@ -35,6 +35,10 @@ bin/telonion check -C ~/code/app           # offline estimate against the last f
 bin/telonion check --staged -C ~/code/app  # what the next commit adds
 bin/telonion status ~/code/*               # hook health and destination rules
 ```
+
+`bin/telonion gui -C ~/code/app` shows the repository’s **Blocked** and **Permitted** rules at `http://127.0.0.1:31337/`. Reload to see changes. To open the same view from Local Models Hub, run `bin/telonion extension install -C ~/code/app` and choose **Start** in the hub.
+
+On macOS, choose **Reveal terms** and use Touch ID or your Mac password to see private-word patterns and `allow:` exceptions. They appear only in a native window. Switching away closes it.
 
 `status --strict` exits `1` for a non-repository, unreadable selected policy, missing required hooks, or a changed or unavailable approved endpoint. Commit hooks are required unless `telonion.checkCommits` is `false`. Credential-only operation without a private word list is valid. Ordinary `status` remains a report.
 
@@ -74,4 +78,4 @@ python3 -m unittest discover -s tests
 
 ## License
 
-MIT, © 2026 [Haedo Labs™](https://haedolabs.com); see [LICENSE](LICENSE).
+MIT, © 2026 [Haedo Labs™](https://haedolabs.com); see [LICENSE](LICENSE). The GUI’s Libre Franklin fonts use the [SIL Open Font License](telonion/ui/OFL.txt).

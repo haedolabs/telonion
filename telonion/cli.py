@@ -4,7 +4,7 @@ import json
 import os
 import sys
 
-from . import NAME, VERSION, count as _count, credits, listed, short_path as _home
+from . import GUI_PORT, NAME, VERSION, count as _count, credits, listed, short_path as _home
 from .destinations import approve_file, describe_destinations, label, set_destination, set_publish_destination
 from .directory import approve_directory_file, incomplete, inspect_directory
 from .hook import HOOKS, commit_hook, inspect_push, install, prepush, state, template_off, template_on, template_state, uninstall
@@ -389,6 +389,16 @@ def cmd_hook(a):
     return code
 
 
+def cmd_gui(a):
+    from .gui import serve
+    return serve(a.C, a.port, not a.no_open)
+
+
+def cmd_extension(a):
+    from .extension import extension
+    return extension(a.action, a.C, a.port)
+
+
 class _UsageError(Exception):
     pass
 
@@ -427,6 +437,23 @@ def main(argv):
     c.add_argument('--follow-tags', action='store_true', help='include the tags Git would send with --follow-tags')
     c.add_argument('refs', nargs='*', metavar='REF', help='one tip for an offline estimate, or Git refspecs with --live')
     c.set_defaults(run=cmd_check)
+    g = sub.add_parser('gui', help='view the rules that block or permit content and destinations',
+                       description='View the selected repository’s blocked and permitted rules. '
+                                   'Reload to read the current policy. On macOS, Reveal terms opens an '
+                                   'authenticated native window for private-word patterns and allow: exceptions.')
+    g.add_argument('-C', default='.', metavar='DIR', help='the repository whose policy to view (default: here)')
+    g.add_argument('--port', type=int, default=GUI_PORT,
+                   help='loopback port (default: %(default)s; use 0 to choose a free port)')
+    g.add_argument('--no-open', action='store_true', help='print the local address without opening a browser')
+    g.set_defaults(run=cmd_gui)
+    e = sub.add_parser('extension', help='register the policy view with Local Models Hub or control its local server',
+                       description='Register one repository window for the hub dashboard and menu-bar app. '
+                                   'Choose Start in the hub to launch the registered window.')
+    e.add_argument('action', choices=('install', 'remove', 'start', 'stop'),
+                   help='register or unregister the extension, or start or stop the selected GUI')
+    e.add_argument('-C', default='.', metavar='DIR', help='the repository for the extension (default: here)')
+    e.add_argument('--port', type=int, default=GUI_PORT, help='fixed loopback port (default: %(default)s)')
+    e.set_defaults(run=cmd_extension)
     d = sub.add_parser('destination', help='approve a Git push endpoint or a direct publish destination')
     d.add_argument('-C', default='.', metavar='DIR', help='the repository')
     d.add_argument('remote', metavar='REMOTE', nargs='?')

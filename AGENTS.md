@@ -14,13 +14,16 @@
 - `telonion/scan.py` reads patch records at Git's LF boundaries and commit messages by object length. Credential assignments include `--name=value` shell options. Distinguish whole variable references from literals and recognize file paths under token, key, and secret names. Always check fixed credential formats. Changed path/object pairs come from NUL-delimited Git output. Every outgoing version checked by name only counts. Inspect only actual tag objects in a negotiated push.
 - `telonion/receipts.py`: `--receipt` saves a live preview or directory result. `TELONION_RECEIPT=1` saves receipts for pushes and live previews. Keep receipts private in the common Git directory. Save counts and the decision; never persist excerpts, URLs, or paths in a receipt.
 - `telonion/cli.py`, `bin/telonion`: the command. `bin/pushgate` is its old name, kept so the hooks written under it still run.
+- `telonion/gui.py`, `telonion/ui/`: `gui -C REPO` serves the repository’s configured Blocked and Permitted rules on `127.0.0.1:31337`. `telonion/policy.py` reads the policy on each page load and authenticated reveal. Mask paths and labels on the page and count private lists and hash-bound approvals. An unreadable policy yields no permissions in either view. The page runs no inspection and changes no policy.
+- `telonion/reveal.py`, `telonion/native/`: **Reveal terms** on macOS requires a same-origin form and fresh device-owner authentication. Bring the status window forward after the system prompt; request terms only when it has focus. Send only configured private-word patterns and `allow:` exceptions through its private pipe. Mask credentials; exclude notes, include paths, `publish-exact:` values, findings, and approval records. Once reading starts, losing focus closes the viewer. Screen lock and timeout also close it. Keep list entries out of HTTP responses, hub data, logs, and temporary files.
+- `telonion/extension.py`: `extension install -C REPO` registers the window with Local Models Hub (extension protocol 1); `extension remove` unregisters it. Bind the menu, page, and local `extension stop` command to the selected worktree. The hub menu links to both sections without receiving policy details.
 - The old name, Push Gate: `OLD`, `setting`, `env`, and the fallbacks in `telonion/scan.py` read its settings (`pushgate.*`), variables (`$PUSHGATE_*`), and files (`~/.config/pushgate/`, `info/pushgate-words`) where the new ones are not set; `old_mark`, `old_names`, and `move_old_names` in `telonion/hook.py` count its hooks as Telonion's (out of date) and move a repository's names over on `telonion install`; `template_on` moves its template folder. Keep them while any repository may still hold the old names.
 - `brand/`: the finished logo, a keep with three merlons and the sapphire dot centred inside it. `docs/icon.png` is the README's icon; `docs/name-dark.svg` and `docs/name-light.svg` are its heading, the name in two tones (the neutral and Haedo Labs™ sapphire), drawn from telonion.io's wordmark.
 - `tests/`: unittest. `tests/_helpers.py` gives each test a temporary folder and replaces git's global and system settings and the word list for its run.
 
 ## Rules of the code
 
-- Standard library only. Python 3.9 or later, git 2.31 or later. No dependencies.
+- Python standard library only. Python 3.9 or later and git 2.31 or later. The optional macOS viewer uses Apple’s Command Line Tools, AppKit, and LocalAuthentication.
 - Fail closed. A Git command that fails is never a clean reading. A selected main list or included file that is missing or unreadable stops the check; an unconfigured default is optional. Resolve relative Git word-list settings at the selected worktree root or bare Git directory, and relative environment paths where the reader runs. A hook whose command is missing stops the push or the commit; status also verifies that Git can execute the wrapper. Raw Git errors and endpoint URLs never enter Telonion's diagnostics.
 - Read more rather than less. When the remote cannot be asked what it holds, the hook reads the pushed history in full.
 - Never print a word from the list or a credential, or the path an `include:` line names (it is a line of a private list). Every hit names its place, with the match masked (`[private]`, `[credential]`); an include is named by its list and line. Output lands in terminals, logs, and AI assistants' transcripts.
@@ -34,3 +37,5 @@
     python3 -m unittest discover -s tests
 
 Run them with Python 3.9 as well, the oldest supported version.
+
+Set `TELONION_TEST_WINDOW=1` on macOS to include the native focus test. It opens a temporary window with made-up terms and simulates the authentication reply.

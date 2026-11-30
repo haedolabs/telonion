@@ -19,7 +19,6 @@ LAUNCHER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 PY = shutil.which('python3') or sys.executable or '/usr/bin/python3'   # the PATH's python3, a stable link, not a
                                                                        # versioned path that an upgrade removes
 LIMIT = 30                                         # hits listed for each kind; the rest are counted
-CUT = '------------------------ >8 ------------------------'           # git's scissors line, after its comment string
 
 
 def mark(name):
@@ -262,27 +261,6 @@ def prepush(argv, refs, repo=None, first=None, save=False):
     return code, lines
 
 
-def kept_message(text, repo):
-    """A commit message as git keeps it. With default cleanup and an editor, git cuts at its scissors line and drops
-    comments; with none (GIT_EDITOR=:), it keeps comments by default. Explicit verbatim, whitespace, and strip cleanup
-    do not cut at scissors; scissors does. Other commit.cleanup changes follow git."""
-    editor = os.environ.get('GIT_EDITOR') != ':'
-    configured = (config(repo, 'commit.cleanup') or ['default'])[-1].lower()
-    mode = configured
-    if mode == 'default':
-        mode = 'strip' if editor else 'whitespace'
-    comment = (config(repo, 'core.commentString') or config(repo, 'core.commentChar') or ['#'])[-1]
-    if comment == 'auto':
-        comment = '#'
-    lines = text.split('\n')
-    cut = f'{comment} {CUT}'
-    if (configured == 'scissors' or (configured == 'default' and editor)) and cut in lines:
-        lines = lines[:lines.index(cut)]
-    if mode == 'strip':
-        lines = [line for line in lines if not line.startswith(comment)]
-    return '\n'.join(lines)
-
-
 def commit_hook(name, argv, repo=None, first=None):
     """git's pre-commit hook (`name` 'pre-commit': what the commit adds, as staged, and who it is by) or its commit-msg
     hook ('commit-msg': the message, in the file git names as the first argument), read against the word lists and
@@ -308,11 +286,12 @@ def commit_hook(name, argv, repo=None, first=None):
         else:
             if not argv:
                 raise OSError('git named no message file')
+            # Git does not pass its effective cleanup options to commit-msg. Check the whole draft.
             with open(argv[0], encoding='utf-8', errors='replace') as f:
-                kept = kept_message(f.read(), repo)
-            r = read_commit(repo, words, staged=False, message=kept)
+                message = f.read()
+            r = read_commit(repo, words, staged=False, message=message)
             if credits.on(repo):
-                r['credits'] = credits.in_message(kept)
+                r['credits'] = credits.in_message(message)
     except GitError as e:
         stops.append(('error', f'could not read what the commit adds: {e}'))
     except OSError:

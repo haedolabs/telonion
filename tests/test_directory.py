@@ -279,6 +279,9 @@ class Directory(Box):
             self.assertEqual(self.check(1)['binary'], 1)
             self.assertEqual(self.approve('data').returncode, 0)
             self.assertEqual(self.check(0)['binary_approved'], 1)
+        for truncated_bom in (b'\xef', b'\xef\xbb'):
+            file.write_bytes(truncated_bom)
+            self.assertEqual(self.check(1)['reasons'], ['binary_unapproved'])
         file.write_bytes(b'x' * (128 * 1024 - 1) + 'é'.encode())
         self.assertEqual(self.check(0)['binary'], 0)
 
@@ -302,6 +305,51 @@ class Directory(Box):
         self.assertEqual(self.check(1)['reasons'], ['binary_unapproved', 'private_word'])
         self.assertEqual(self.approve('data').returncode, 0)
         self.assertEqual(self.check(1)['reasons'], ['private_word'])
+
+    def test_binary_gaps_cannot_create_text_matches_or_exact_lines(self):
+        self.enroll()
+        asset = self.root / 'asset.bin'
+        own = Path(self.repo_dir, '.git/info/telonion-words')
+        label = 'Café quokka'
+        own.write_text('publish-exact: ' + json.dumps(label) + '\n')
+        token = TOKEN.encode('ascii')
+        for gap in (b'\xff', b'\0'):
+            with self.subTest(gap=gap):
+                line = label.encode('utf-8')
+                # The CRLF straddles a read boundary; the complete label occurs on both sides of a binary record.
+                prefix = (b'\xef\xbb\xbf' + line + b'\n').ljust(128 * 1024 - 1, b' ') + b'\r\n'
+                body = prefix + b'quo' + gap + b'kka ' + token[:12] + gap + token[12:] + b'\r' + line
+                asset.write_bytes(body)
+                self.assertEqual(self.approve(asset.name).returncode, 0)
+                self.assertEqual(self.check(0)['binary_approved'], 1)
+                asset.write_bytes(body + b'\n' + gap + line)
+                self.assertEqual(self.approve(asset.name).returncode, 0)
+                self.assertEqual(self.check(1)['reasons'], ['private_word'])
+                human = self.command('check', '-C', self.repo_dir, '--directory', self.root, '--destination', TARGET)
+                self.assertIn('asset.bin:5: private word', human.stdout)
+                self.assertNotIn('quokka', human.stdout)
+
+    def test_newline_free_binary_padding_is_not_buffered_as_text(self):
+        from telonion import directory
+
+        asset = self.root / 'asset.bin'
+        with asset.open('wb') as stream:
+            stream.write(b'first')
+            stream.seek(4 * 1024 * 1024)
+            stream.write(b'last')
+        sizes = []
+        original = directory._text_reasons
+
+        def check_span(text, words, exact=True):
+            if text:
+                sizes.append(len(text))
+            return original(text, words, exact)
+
+        with patch.object(directory, '_text_reasons', check_span):
+            digest, binary, found = directory.read_file(None, asset, asset.stat(), inspect=True)
+        self.assertEqual(sizes, [5, 4])
+        self.assertEqual((binary, found), (True, {}))
+        self.assertEqual(digest, hashlib.sha256(asset.read_bytes()).digest())
 
     def test_symlinks_and_special_files_are_incomplete_and_never_approved(self):
         self.enroll()

@@ -358,6 +358,32 @@ class Credentials(Box):
         self.assertEqual([excerpt for _, excerpt in result['private']], ['tool [credential] [private]'])
         self.assertNotIn(value, repr(result))
 
+    def test_variable_references_and_versioned_file_paths_are_not_credentials(self):
+        references = ('"${EXAMPLE_PASSWORD}"', "'{settings.password_value}'", '$EXAMPLE_PASSWORD',
+                      '"$EXAMPLE_PASSWORD_2"', '{quote}{literal}{quote}', '"${FIRST}${SECOND}"')
+        paths = ('/etc/example/v2/token.conf', '../config/v2/token', '~/.config/v2/key.json',
+                 'config/v2/token.txt', r'C:\config\v2\token.conf', '/etc/v2/{filename}')
+        for text in ([f'password = {ref}' for ref in references]
+                     + [f'--api-token="{path}"' for path in paths] + [f'client_secret={paths[0]}']):
+            with self.subTest(text=text):
+                self.assertEqual(credential_spans(text), (None, []))
+
+        value = 'made-up-' + 'value-1234'
+        for literal in (value, value + '/more', '${EXAMPLE_PASSWORD:-' + value + '}', '$EXAMPLE_PASSWORD-' + value,
+                        '{first}{second}' + value):
+            for quote in ('', '"'):
+                with self.subTest(literal=literal, quote=quote):
+                    text = f'password={quote}{literal}{quote}'
+                    self.assertEqual(credential_spans(text)[1], [(0, len(text))])
+        assignment = 'password:' + value
+        for suffix in ('}', '}(item)'):
+            self.assertEqual(credential_spans('settings={' + assignment + suffix)[1], [(10, 10 + len(assignment))])
+        opaque = '/' + 'A1b2C3d4' * 4
+        self.assertTrue(credential_spans('api_key=' + opaque)[1])
+        what, spans = credential_spans(f'--api-token="/etc/v2/{TOKEN}"')
+        self.assertEqual(what, 'a GitHub token')
+        self.assertTrue(spans)
+
     def test_a_token_key_or_secret_literal_holds_a_digit(self):
         for text in ('tokenHeader = "X-Extension-Token"', '"token": "/tmp/example.token",',
                      'let token = e.token.isEmpty ? nil : e.token', "manifest(token_header='Authorization')",

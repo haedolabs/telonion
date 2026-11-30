@@ -181,17 +181,20 @@ class Commit(Box):
         self.stage(self.r, {'.github/workflows/ci.yml': 'on: push\n'})
         self.assertEqual(self.pre_commit()[0], 0)
 
-    def test_the_message_as_git_keeps_it(self):
-        os.environ['GIT_EDITOR'] = ':'           # git's sign to hooks that no editor runs: every line is kept
-        code, out = self.commit_msg('fine\n# zephyr, kept with no editor\n')
-        self.assertEqual(code, 1, out)
-        self.assertIn('private word: commit message: # [private], kept with no editor', out)
-        del os.environ['GIT_EDITOR']             # an editor: git drops its comment lines, and all below its scissors
-        code, out = self.commit_msg('fine\n# zephyr in a comment\n# ------------------------ >8 ------------------------\n'
-                                    '+zephyr in the diff below\n')
-        self.assertEqual(code, 0, out)
-        self.assertIn('the commit message read: nothing private and no credentials', out)
-        self.assertEqual(self.commit_msg('the zephyr notes\n# a comment\n')[0], 1)
+    def test_the_entire_message_draft_is_checked(self):
+        self.git(self.r, 'config', 'telonion.holdCredits', 'true')
+        message = ('Subject\n# zephyr in a comment\n# ------------------------ >8 ------------------------\n'
+                   f'{TOKEN}\nAssisted-by: Test fixture\n')
+        for editor in (':', 'editor'):
+            with self.subTest(editor=editor):
+                os.environ['GIT_EDITOR'] = editor
+                code, out = self.commit_msg(message)
+                self.assertEqual(code, 1, out)
+                self.assertIn('# [private] in a comment', out)
+                self.assertIn('a GitHub token: commit message: [credential]', out)
+                self.assertIn('commit message line 5: an Assisted-by line', out)
+                self.assertNotIn('zephyr', out)
+                self.assertNotIn(TOKEN, out)
 
     def test_the_commit_check_turned_off_in_a_repository(self):
         self.git(self.r, 'config', 'telonion.checkCommits', 'false')
@@ -327,6 +330,31 @@ class Install(Box):
                 self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn('private word: commit message: [private] stays in the message', p.stderr)
                 self.assertNotIn('zephyr', p.stderr)
+
+    def test_hook_checks_text_git_can_keep_under_cleanup_overrides(self):
+        self.words('zephyr\n')
+        plain, guarded = self.repo('plain'), self.repo('guarded')
+        self.assertTrue(hook.install(guarded)[0])
+        editor = os.path.join(self.box, 'editor')
+        self.write(editor, '#!/bin/sh\nexit 0\n')
+        cut = '# ------------------------ >8 ------------------------\n'
+        for mode, args, line in (('default', ['--edit'], 'zephyr footer'),
+                                 ('scissors', [], 'zephyr footer'),
+                                 ('scissors', ['--edit', '--cleanup=verbatim'], 'zephyr footer'),
+                                 ('strip', ['--cleanup=verbatim'], '# zephyr heading')):
+            with self.subTest(mode=mode, args=args):
+                for repo in (plain, guarded):
+                    self.git(repo, 'config', 'commit.cleanup', mode)
+                    p = subprocess.run(['git', '-C', repo, 'commit', '--allow-empty', '-q', *args, '-m',
+                                        'Notes\n\n' + cut + line], capture_output=True, text=True,
+                                       env=dict(os.environ, GIT_EDITOR=editor))
+                    if repo == plain:
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                        self.assertIn(line, self.git(repo, 'log', '-1', '--format=%B'))
+                    else:
+                        self.assertNotEqual(p.returncode, 0, p.stderr)
+                        self.assertIn('[private]', p.stderr)
+                        self.assertNotIn('zephyr', p.stderr)
 
     def test_the_repositorys_own_hook_is_kept_and_runs_first(self):
         self.words('zephyr\n')

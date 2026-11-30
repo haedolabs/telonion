@@ -90,15 +90,20 @@ def repository_root(repo, git_env=None):
     return os.fsdecode(root.removesuffix(b'\n'))
 
 
-def _selected_words(repo, git_env=None, *, from_root=False):
-    if env('WORDS'):
-        return os.path.expanduser(env('WORDS'))
+def _selected_words(repo, git_env=None):
+    """Environment paths start where the reader runs; Git settings start at the selected repository's root."""
+    path = env('WORDS')
+    if path is not None:
+        return os.path.join(os.getcwd(), os.path.expanduser(path))
     set_in_git = setting(repo, 'words', '--type=path', git_env=git_env)
     if set_in_git:
         path = os.path.expanduser(set_in_git[-1])
-        if from_root and not os.path.isabs(path):
+        if os.path.isabs(path):
+            return path
+        try:
             return os.path.join(repository_root(repo, git_env), path)
-        return path
+        except GitError:
+            raise ListError('the repository root for the configured word list could not be read') from None
     return None
 
 
@@ -243,7 +248,7 @@ def _own_list(common):
 def read_words(repo='.', *, common=None, git_env=None):
     """The main list (words_path) and the repository's own (own_words_path), read as one, or None when neither
     exists. A list that exists and cannot be read raises OSError: a list that exists is never skipped."""
-    selected = _selected_words(repo, git_env, from_root=common is not None)
+    selected = _selected_words(repo, git_env)
     path = selected if selected is not None else _home_config('words.txt')
     main = Words.read(path, 'main word list')
     if main is None and (selected is not None or os.path.lexists(path)):
@@ -277,18 +282,21 @@ CREDENTIALS = [(what, re.compile(p, flags)) for what, p, flags in (   # fixed pr
 # An assignment is a candidate only when its complete name has a secret component. Splitting snake, kebab, dotted,
 # and capitalized or compact uppercase compound names catches client_secret, DB_PASSWORD, AWS_SECRET_ACCESS_KEY,
 # clientSecret, and CLIENTSECRET without treating ordinary words such as secretive or tokenizer as credentials.
-# Quoted JSON keys, long shell option assignments, and unquoted values count. An unquoted reference, such as
-# {name} or ${name}, names where a value comes from and is not a literal. Under a token, key, or secret name, a
-# literal holds a digit, as a generated value does; one without, such as a header name, a path, or a variable, is
-# not one. Under a password name, any literal counts.
+# Read the name first. A non-secret outer name must not consume an assignment nested in its value.
 _ASSIGNMENT = re.compile(r'''
     (?<![A-Za-z0-9_.-])
     (?:export\s+)?
     (?P<quote>["\']?)(?:--)?(?P<name>[A-Za-z][A-Za-z0-9_.-]*)(?P=quote)
     \s*[:=]\s*
-    (?P<value> "[^"\s]{12,}" | \'[^\'\s]{12,}\' | (?!\$?\{)[^"\'\s,;&}(]{12,}(?=$|\s|[,;&}#"\']) )
 ''', re.I | re.X)
-
+_MIN_LITERAL = 12
+_VALUE = re.compile(r''' "[^"\s]+" | '[^'\s]+' | [^"'\s,;&(]+ (?=$|[\s,;&}\#"']) ''', re.X)
+_REFERENCE = re.compile(r'\$[A-Za-z_]\w*|\$?\{[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\}', re.ASCII)
+_FILE_PATH = re.compile(r'''
+      (?: \.{1,2}[/\\] | ~[/\\] | [A-Za-z]:[/\\] | \\\\ ) (?:[\w.-]+[/\\])*[\w.-]+
+    | / (?:[\w.-]+/)+[\w.-]+
+    | (?: / | (?:[\w.-]+[/\\])+ ) [\w.-]+\.[A-Za-z][A-Za-z0-9]*
+''', re.X)
 
 _SECRET_PARTS = frozenset(('password', 'passwd', 'secret', 'token', 'apikey'))
 _COMPACT_SECRET = re.compile(r'(?:password|passwd|secret(?:key|accesskey)?|token|apikey)$')
@@ -312,6 +320,42 @@ def _password_name(name):
     return bool({'password', 'passwd'}.intersection(parts)) or bool(_COMPACT_PASSWORD.search(''.join(parts)))
 
 
+def _assignment_value(text, start):
+    """Return the value without quotes and the end of its span in the original text."""
+    match = _VALUE.match(text, start)
+    if not match:
+        return '', start
+    value = match.group()
+    if value[0] in ('"', "'"):
+        return value[1:-1], match.end()
+    # Keep the braces of substitutions. An unpaired closing brace belongs to the enclosing record.
+    depth = 0
+    for brace in re.finditer('[{}]', value):
+        if brace[0] == '{':
+            depth += 1
+        elif depth:
+            depth -= 1
+        else:
+            return value[:brace.start()], start + brace.start()
+    return value, match.end()
+
+
+def _assignment_spans(text):
+    end = 0
+    for key in _ASSIGNMENT.finditer(text):
+        name = key['name']
+        if key.start() < end or not _secret_name(name):
+            continue
+        value, stop = _assignment_value(text, key.end())
+        if len(value) < _MIN_LITERAL or not _REFERENCE.sub('', value):
+            continue
+        if not _password_name(name):
+            if not any(c.isdigit() for c in value) or _FILE_PATH.fullmatch(_REFERENCE.sub('name', value)):
+                continue
+        end = stop
+        yield key.start(), end
+
+
 KEY_FILES = re.compile(r'(?:^|/)(?:\.env(?:\.[^/]*)?|id_(?:rsa|dsa|ecdsa|ed25519)|credentials(?:\.json)?|\.netrc|\.pypirc|'
                        r'[^/]*\.(?:pem|p12|pfx|key|keystore|jks|mobileprovision))$', re.I)
 KEY_FILES_OK = re.compile(r'\.env\.(?:example|sample|template)$')
@@ -329,17 +373,18 @@ def unapproved_code(path, allowed):
 
 def credential_spans(text):
     """The credentials in `text`: (what the first one is, [(start, end)]), or (None, [])."""
+    # Every fixed-format credential is longer too. Most spans between binary bytes are only a few characters.
+    if len(text) < _MIN_LITERAL:
+        return None, []
     what, spans = None, []
     for name, p in CREDENTIALS:
         for m in p.finditer(text):
             what = what or name
             spans.append(m.span())
     if '=' in text or ':' in text:
-        for m in _ASSIGNMENT.finditer(text):
-            name = m.group('name')
-            if _secret_name(name) and (_password_name(name) or any(c.isdigit() for c in m.group('value'))):
-                what = what or 'a literal given to a secret name'
-                spans.append(m.span())
+        for span in _assignment_spans(text):
+            what = what or 'a literal given to a secret name'
+            spans.append(span)
     return what, spans
 
 

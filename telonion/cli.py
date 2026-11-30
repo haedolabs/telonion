@@ -19,6 +19,8 @@ pattern a line (a regular expression, capitals and small letters alike; a line t
 `allow: <pattern>` for text that may appear though it holds a word, `include: <path>` for another list read as part of it
 (a path from ~, or from the list's own folder; a file it names that is missing or cannot be read stops every push and
 commit), and # for notes. An explicitly selected main list is required; the unconfigured default is optional.
+A relative Git setting starts at the worktree root or bare Git directory. A relative environment path starts in the
+reader's working directory (Git's hook directory for a live preview or push).
 In a repository list, `publish-exact: "text"` permits one complete original line or relative path for directory
 private-word checks. Capitalization and whitespace must match. Credential checks and Git checks still apply.
 No hit is printed in full: each names its place, with the word or credential masked.
@@ -402,8 +404,9 @@ def main(argv):
     p.add_argument('--version', action='version', version=f'{NAME} {VERSION}')
     sub = p.add_subparsers(dest='command', metavar='command')
     c = sub.add_parser('check', help='inspect a prepared directory, a live push, staged changes, or an offline estimate',
-                       epilog='Credential assignments include --name=value shell options. With telonion.holdCredits '
-                              'true, commit and tag messages are read for credit lines too.')
+                       epilog='Credential assignments include --name=value shell options. Whole variable references '
+                              'and file paths under token, key, and secret names are distinct from literals. With '
+                              'telonion.holdCredits true, commit and tag messages are read for credit lines too.')
     c.add_argument('-C', default='.', metavar='DIR', help='the repository supplying policy and approvals (default: here)')
     c.add_argument('--remote', help='the remote to preview (Git’s default on a live check without refspecs; else origin)')
     how = c.add_mutually_exclusive_group()
@@ -411,7 +414,8 @@ def main(argv):
     how.add_argument('--all', action='store_true', help='read every commit the tip reaches, as before a first push')
     how.add_argument('--staged', action='store_true', help='read what is staged for the next commit, and who it is by, '
                                                            'as the pre-commit hook does')
-    how.add_argument('--directory', metavar='DIR', help='inspect this exact prepared directory, relative to the caller')
+    how.add_argument('--directory', metavar='DIR', help='inspect this prepared directory, relative to the caller; '
+                                                        'check readable spans in binary files too')
     c.add_argument('--destination', metavar='TARGET', help='with --directory: the publish target from the upload settings')
     c.add_argument('--json', action='store_true', help='with --directory: one JSON result; exit 0 passed or 1 held '
                                                        '(with a tree digest), 2 incomplete (null digest)')
@@ -467,7 +471,9 @@ def main(argv):
     w.add_argument('--init', action='store_true', help='make the word list, readable by you alone')
     w.add_argument('--here', action='store_true', help="with --init: make the repository's own list instead")
     w.set_defaults(run=cmd_words)
-    h = sub.add_parser('hook', help="what git's hooks run: pre-push (refs on stdin), pre-commit, and commit-msg")
+    h = sub.add_parser('hook', help="what git's hooks run: pre-push (refs on stdin), pre-commit, and commit-msg",
+                       epilog="commit-msg checks the whole draft before Git's final cleanup, including comments "
+                              "and text below the scissors line.")
     h.add_argument('--as', dest='kind', choices=HOOKS, default='pre-push', help='which hook git runs (default: pre-push)')
     h.add_argument('--first', metavar='HOOK', help="the repository's own hook; push destination and transfer checks take precedence")
     h.add_argument('--preview-output', help=argparse.SUPPRESS)

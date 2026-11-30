@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 from _helpers import BIN, Box
 from telonion import NAME, VERSION
@@ -63,6 +64,64 @@ class Command(Box):
         out = self.run_command('status', os.path.join(self.box, 'no-such-folder')).stdout
         self.assertIn('not a git repository', out)
         self.assertIn('~/elsewhere/my words.txt: 1 pattern', out)
+
+    def test_relative_git_list_uses_the_selected_worktree(self):
+        del os.environ['TELONION_WORDS']
+        repo = self.repo()
+        self.commit(repo, {'notes.txt': 'quokka\n'})
+        self.git(repo, 'config', 'telonion.words', 'policy.txt')
+        nested = Path(repo, 'nested')
+        nested.mkdir()
+        other = Path(self.box, 'policy.txt')
+        other.write_text('unrelated\n')
+        self.assertEqual(self.run_command('install', '-C', repo).returncode, 0)
+        self.assertEqual(self.run_command('status', '--strict', nested).returncode, 1)
+        self.assertEqual(self.run_command('check', '--all', '-C', nested).returncode, 2)
+        self.assertEqual(self.run_command('words', '--init', '-C', nested).returncode, 0)
+        self.assertTrue(Path(repo, 'policy.txt').is_file())
+        self.assertEqual(other.read_text(), 'unrelated\n')
+        other.unlink()
+        Path(repo, 'policy.txt').write_text('quokka\n')
+        self.assertEqual(self.run_command('status', '--strict', nested).returncode, 0)
+        self.stage(repo, {'second.txt': 'quokka\n'})
+        self.git(repo, 'remote', 'add', 'origin', self.bare())
+        for args in (('--all',), ('--staged',), ('--live', 'main')):
+            result = self.run_command('check', '-C', nested, *args)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('[private]', result.stdout)
+            self.assertNotIn('quokka', result.stdout)
+
+    def test_bare_and_linked_worktrees_resolve_their_own_relative_lists(self):
+        del os.environ['TELONION_WORDS']
+        repo, bare = self.repo(), self.bare()
+        self.commit(repo, {'notes.txt': 'plain\n'})
+        linked = Path(self.box, 'linked')
+        self.git(repo, 'worktree', 'add', '-q', '-b', 'side', linked)
+        for target in (bare, linked):
+            with self.subTest(target=target):
+                self.git(target, 'config', 'pushgate.words', 'policy/list')
+                self.assertEqual(self.run_command('words', '-C', target, '--init').returncode, 0)
+                self.assertTrue(Path(target, 'policy/list').is_file())
+        self.assertFalse(Path(repo, 'policy').exists())
+        self.assertFalse(Path(self.box, 'policy').exists())
+        self.git(repo, 'config', '--global', 'telonion.words', 'policy/list')
+        self.assertEqual(self.run_command('status', '--strict', self.box).returncode, 1)
+
+    def test_a_preview_resolves_an_environment_list_the_same_way_as_a_push(self):
+        repo = self.repo()
+        self.commit(repo, {'notes.txt': 'quokka\n'})
+        self.git(repo, 'remote', 'add', 'origin', self.bare())
+        os.environ['TELONION_WORDS'] = 'policy.txt'
+        Path(self.box, 'policy.txt').write_text('unrelated\n')
+        Path(repo, 'policy.txt').write_text('quokka\n')
+        self.assertEqual(self.run_command('install', '-C', repo).returncode, 0)
+        self.assertEqual(self.run_command('check', '--all', '-C', repo).returncode, 0)
+        push = subprocess.run(['git', '-C', repo, 'push', 'origin', 'main'], cwd=self.box, capture_output=True, text=True)
+        self.assertNotEqual(push.returncode, 0, push.stderr)
+        self.assertIn('[private]', push.stderr)
+        preview = self.run_command('check', '-C', repo, '--live', 'main')
+        self.assertEqual(preview.returncode, 1, preview.stdout + preview.stderr)
+        self.assertIn('[private]', preview.stdout)
 
     def test_status_install_and_version(self):
         r = self.repo()

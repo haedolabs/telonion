@@ -13,7 +13,7 @@ A word that a later commit removed is still in the commit that added it, so it s
 
 An embedded carriage return does not end an added Git line. Telonion reads the complete stored commit message by its byte count, in its declared encoding or UTF-8. A short object read stops the check.
 
-Before each commit, what that commit adds: the lines it adds, as staged (`git commit -a` and `git commit <file>` included), the names of the files it adds or renames, its author and committer, and its message as git will keep it. With default cleanup and an editor, git drops the message's comment lines and everything below its scissors line, and so does the check. Explicit `verbatim`, `whitespace`, and `strip` cleanup keep text below that line; `scissors` removes it.
+Before a commit, the pre-commit hook checks the staged additions (`git commit -a` and `git commit <file>` included), names of added or renamed files, author, and committer. The commit-msg hook reads the whole message draft, including comment lines and text below Git's scissors line. Git does not tell the hook which cleanup options the caller selected. A line that Git would later remove can stop the commit. The push check reads the stored message.
 
 ## Preview
 
@@ -42,7 +42,7 @@ File approvals bind the remote name, endpoint, repository-relative path, and ful
 
 `check -C REPO --directory STAGE --destination TARGET --json` reads the directory the publisher has prepared. `STAGE` is relative to the caller's working directory, independent of `-C`. It can be outside the source repository. Every regular file and directory under it counts, including dotfiles, ignored files, and empty directories. Git's index, history, hooks, and remotes are not involved.
 
-`REPO` supplies the usual word lists, `allowCode` rules, and repository-local approvals. In directory mode a relative `telonion.words` Git setting starts at the worktree root (the Git directory for a bare repository). A relative `$TELONION_WORDS` starts at the caller's working directory.
+`REPO` supplies the [word lists](#the-word-list), `allowCode` rules, and repository-local approvals.
 
 Build `TARGET` from the **actual upload settings**: `cloudflare-pages/ACCOUNT/PROJECT/ENVIRONMENT/BRANCH`. Use the 32-hex-digit account ID, the lowercase project slug, `production` or `preview`, and the exact branch for either environment. Uppercase and lowercase hex identify the same account. Preserve the branch spelling, including capitals and slashes; use printable non-space characters and no empty, `.` or `..` path segments. The string is not a URL. Changing any field identifies a different destination. Telonion makes no request to Cloudflare.
 
@@ -55,7 +55,7 @@ telonion check -C "$repo" --directory "$stage" --destination "$target" --json
 
 - **Destination approval is required**, even for a text-only or empty stage. Register each site separately. `destination --remove --publish TARGET` withdraws approval. These approvals have no effect on Git pushes.
 - **File approval** binds the destination ID, full stage-relative path, and SHA-256 of the file bytes, without Git filters or line-ending conversion. Supply the path as it appears in the tree, with `/` separators and no empty, `.` or `..` segments. `approve --remove` with the same arguments withdraws that version. Removing a destination holds all its files; re-registering the same target retains its earlier file approvals. Only hashes are stored, in `telonion.publishDestination` and `telonion.publishFile` in the repository's local Git config.
-- **Content checks** cover relative names, UTF-8 text line by line, key filenames, and the usual host/install code filenames. Invalid UTF-8, non-text control bytes, and common document, archive, and media filenames require binary approval. Text in one of those named formats is still checked if the bytes are readable as UTF-8 text. Readable portions of a mixed binary file also produce findings; binary approval does not clear them. Approval does not excuse a private path, a credential, or a text finding. Telonion does not decode images or unpack documents.
+- **Content checks** cover relative names, UTF-8 text line by line, key filenames, and the usual host/install code filenames. Invalid UTF-8, non-text control bytes, and common document, archive, and media filenames require binary approval. Invalid bytes and non-text controls separate readable spans. Telonion checks each span at its original line number. Only an intact text line can use `publish-exact:`. Binary approval does not clear a private path, a credential, or a text finding. Telonion does not decode images or unpack documents.
 - **Entry types:** regular files and directories only. A symbolic link (including at the stage root), FIFO, device, or socket makes the inspection incomplete. Directory mode needs filesystem support for descriptor-relative opens without following links.
 
 ### Result for the publisher
@@ -95,14 +95,15 @@ Each Git receipt is a separate JSON file (mode `0600`) in the common Git directo
 ## What stops a push
 
 - A word or pattern from your private list: names, places, account numbers, or anything else that must stay private.
-- A credential in one of these fixed formats: GitHub, AWS, Slack, Anthropic, OpenAI, Google, Stripe, npm, and Hugging Face tokens and keys, private key blocks, and a quoted or unquoted long literal given to a name like `password`, `client_secret`, or `AWS_SECRET_ACCESS_KEY`. JSON keys and `--name=value` shell options count. Under a token, key, or secret name, the literal holds a digit, as a generated value does; a header name, a path, a variable, or a `{…}` or `${…}` placeholder is not one. Under a password name, any long literal counts.
+- A credential in a fixed format: GitHub, AWS, Slack, Anthropic, OpenAI, Google, Stripe, npm, and Hugging Face tokens and keys, or a private key block.
+- A quoted or unquoted literal of at least 12 non-whitespace characters assigned to a password name. A token, key, or secret name also requires a digit. JSON keys and `--name=value` shell options count. A value made entirely of `$NAME`, `${NAME}`, or `{name}` references, including dotted names inside braces, can be quoted or unquoted. Under token, key, and secret names, recognizable file paths count as references, even with digits or variables: `../config/v2/key`, `/etc/app/v2/key`, and `config/v2/key.txt`, for example. A leading slash alone does not identify a path. Fixed credential formats are checked everywhere, including in a path.
 - A file that holds keys by its name: `.env`, `id_ed25519`, `*.pem`, `credentials.json`, and others.
 - A new file that makes code run on a hosting service or on install, such as a GitHub workflow, `package.json`, `setup.py`, `pyproject.toml`, or a `Makefile`, unless the repository lists it: `git config --add telonion.allowCode pyproject.toml`.
 - A push that rewrites or deletes a branch on the remote, or lands on a remote commit this checkout has never seen. `TELONION_ALLOW_REWRITE=1` lets one through on purpose, and `git config telonion.allowRewrite true` turns the rule off for a repository.
 - With `git config telonion.holdCredits true`, for one repository or with `--global` for every one: a line in a commit or tag message that credits a coding assistant. That is a `Co-Authored-By:` or `Assisted-by:` trailer, whoever it names, or a line that opens with "Generated with" or "Generated by", after any symbols. It is off by default, since a repository can have people as co-authors, and `false` in one repository turns it off there. `check` lists them as credit lines.
 - An unapproved destination or file version when the repository requires approval. A ref pointing directly or through a tag to an object other than a commit is held for lack of an inspection.
 
-A commit is stopped by the first three: a private word, a credential, or a file that holds keys by its name. Its message is also read for a credit line when `telonion.holdCredits` is true. A new file that runs code waits for the push.
+A private word, a credential, or a file that holds keys by its name stops a commit. Its message is also read for a credit line when `telonion.holdCredits` is true. A new file that runs code waits for the push.
 
 Telonion masks findings and private names in its diagnostics, omits addresses, and gives a short reason for Git failures. Its output is separate from Git's and from a repository's own hooks. A finding identifies its place:
 
@@ -118,6 +119,8 @@ One pattern a line: a regular expression, in which capitals and small letters ma
 1. `$TELONION_WORDS`;
 2. `git config telonion.words` (the repository's setting, then the global one);
 3. `~/.config/telonion/words.txt`.
+
+A relative `telonion.words` Git setting starts at the selected worktree root, or at the Git directory for a bare repository. A relative `$TELONION_WORDS` starts in the reader's working directory: the caller's for direct checks, or the hook's for a live preview or push. An absolute path selects the same environment list from any directory.
 
 `telonion words --init` makes the list, readable by you alone. `telonion words` counts its lines and never prints them.
 

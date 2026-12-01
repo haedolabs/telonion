@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Run the tests on this Python and on Python 3.9, the oldest supported. Where the local-models hub is installed, the run
+takes its turn in the hub's heavy-run queue, and each suite says how long it took in earlier runs before it starts."""
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUN = "Telonion tests"
+
+
+def version(executable):
+    return subprocess.check_output([executable, "-I", "-c", "import platform; print(platform.python_version())"], text=True).strip()
+
+
+def hub_step(name, *args):
+    """A step of this run in the hub's step timings: with --estimate, the line saying how long it took in earlier runs on
+    this computer; with --took, its time is kept for the next run. Nothing where the hub does not time steps."""
+    hub = shutil.which("localmodels")
+    if not hub:
+        return ""
+    try:
+        result = subprocess.run([hub, "step", name, "--run", RUN, *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def pythons():
+    found = [sys.executable]
+    if sys.version_info[:2] != (3, 9):
+        oldest = os.environ.get("TELONION_TEST_PY39") or shutil.which("python3.9") or "/usr/bin/python3"
+        if not Path(oldest).is_file() or not version(oldest).startswith("3.9."):
+            print("Set TELONION_TEST_PY39 to a Python 3.9 executable to test the oldest supported version.", file=sys.stderr)
+            return []
+        found.append(oldest)
+    return found
+
+
+def main():
+    hub = shutil.which("localmodels")
+    if hub and not os.environ.get("HEAVY_HELD") and os.environ.get("HEAVY") != "off":
+        os.execv(hub, [hub, "heavy", "run", "--name", RUN, "--", sys.executable, *sys.argv])
+    interpreters = pythons()
+    if not interpreters:
+        return 1
+    passed = True
+    for executable in interpreters:
+        step = "suite on Python " + ".".join(version(executable).split(".")[:2])
+        estimate = hub_step(step, "--estimate")
+        if estimate:
+            print(estimate, flush=True)
+        began = time.monotonic()
+        result = subprocess.run([executable, "-B", "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT)
+        hub_step(step, "--took", f"{time.monotonic() - began:.2f}", "--exit", str(result.returncode))
+        print(f"{step}: {'passed' if result.returncode == 0 else 'FAILED'}", flush=True)
+        passed = passed and result.returncode == 0
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

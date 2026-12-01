@@ -19,7 +19,7 @@
 - `telonion/extension.py`: `extension install -C REPO` registers the window with Local Models Hub (extension protocol 1); `extension remove` unregisters it. Bind the menu, page, and local `extension stop` command to the selected worktree. The hub menu links to both sections without receiving policy details.
 - The old name, Push Gate: `OLD`, `setting`, `env`, and the fallbacks in `telonion/scan.py` read its settings (`pushgate.*`), variables (`$PUSHGATE_*`), and files (`~/.config/pushgate/`, `info/pushgate-words`) where the new ones are not set; `old_mark`, `old_names`, and `move_old_names` in `telonion/hook.py` count its hooks as Telonion's (out of date) and move a repository's names over on `telonion install`; `template_on` moves its template folder. Keep them while any repository may still hold the old names.
 - `brand/`: the finished logo, a keep with three merlons and the sapphire dot centred inside it. `docs/icon.png` is the README's icon; `docs/name-dark.svg` and `docs/name-light.svg` are its heading, the name in two tones (the neutral and Haedo Labs™ sapphire), drawn from telonion.io's wordmark.
-- `tests/`: unittest. `tests/_helpers.py` gives each test a temporary folder and replaces git's global and system settings and the word list for its run.
+- `tests/`: unittest; `bin/test` runs them on both supported Pythons. `tests/_helpers.py` gives each test a temporary folder and replaces git's global and system settings and the word list for its run.
 
 ## Rules of the code
 
@@ -34,8 +34,8 @@
 
 ## Run the tests
 
-    python3 -m unittest discover -s tests
+    bin/test
 
-Run them with Python 3.9 as well, the oldest supported version.
+It runs the suite on this Python and on Python 3.9, the oldest supported version (`TELONION_TEST_PY39` names it when it is not `python3.9` or `/usr/bin/python3`). Where the local-models hub is installed, the run takes its turn in the hub's heavy-run queue and each suite says how long it took in earlier runs before it starts. One suite on one Python: `python3 -m unittest discover -s tests`.
 
 Set `TELONION_TEST_WINDOW=1` on macOS to include the native focus test. It opens a temporary window with made-up terms and simulates the authentication reply.

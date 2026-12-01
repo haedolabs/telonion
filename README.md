@@ -73,8 +73,10 @@ What it reads, the word list, settings, the old name Push Gate, and its limits: 
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests
+bin/test
 ```
+
+It runs the suite on this Python and on Python 3.9, the oldest supported version.
 
 ## License
 

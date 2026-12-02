@@ -165,7 +165,7 @@ class Inspection(Box):
         self.assertTrue(hook.install(self.r)[0])
         for p in (self.live('main'), self.push('main')):
             self.assertNotEqual(p.returncode, 0)
-            self.assertIn('checked by name only', p.stdout + p.stderr)
+            self.assertIn('readable blob text checked', p.stdout + p.stderr)
         receipts = Path(self.r, '.git', 'info', 'telonion-receipts')
         self.assertFalse(receipts.exists())
         self.assertEqual(self.command('approve', 'origin', name).returncode, 0)
@@ -196,7 +196,7 @@ class Inspection(Box):
         self.enable(release=True)
         p = self.live('main')
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn('2 file versions checked by name only', p.stdout)
+        self.assertIn('2 opaque file versions', p.stdout)
         for rev, path in (('HEAD^^', asset.name), ('HEAD^', 'moved')):
             self.assertEqual(self.command('approve', 'origin', path, '--at', rev).returncode, 0)
         self.assertEqual(self.live('main').returncode, 0)

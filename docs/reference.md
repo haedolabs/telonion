@@ -11,7 +11,7 @@ Every commit the remote does not hold yet, each on its own:
 
 A word that a later commit removed is still in the commit that added it, so it still stops the push. The hook asks the remote what it holds at push time (`git ls-remote`), so a remote that was deleted and made again empty is read as empty. If the remote cannot be asked, the hook reads the pushed history in full. Git replacement refs never substitute a different object for inspection.
 
-An embedded carriage return does not end an added Git line. Telonion reads the complete stored commit message by its byte count, in its declared encoding or UTF-8. A short object read stops the check.
+An embedded carriage return does not end an added Git line. Telonion reads the complete stored commit message by its byte count, in its declared encoding or UTF-8. Author and committer identities are checked for both private words and credentials. An embedded merge tag is checked with its containing commit, including its message and credit lines. A short object read stops the check.
 
 Before a commit, the pre-commit hook checks the staged additions (`git commit -a` and `git commit <file>` included), names of added or renamed files, author, and committer. The commit-msg hook reads the whole message draft, including comment lines and text below Git's scissors line. Git does not tell the hook which cleanup options the caller selected. A line that Git would later remove can stop the commit. The push check reads the stored message.
 
@@ -42,7 +42,7 @@ The version 1 manifest is `extensions/telonion.json` in the hub’s state folder
 | Command | Effect in this repository |
 |---|---|
 | `telonion destination origin` | Approve the named remote and its current push endpoint. The first rule holds every other destination until approved. |
-| `telonion destination --release release` | Approve that endpoint and require approval for every file version checked by name only. |
+| `telonion destination --release release` | Approve that endpoint and require private-word patterns and approval for every opaque file version. |
 | `telonion destination --remove release` | Withdraw the destination. Removing the last one leaves all destinations held. |
 | `telonion approve release docs/guide.pdf` | Approve the committed file at `HEAD`. The working copy is not used. |
 | `telonion approve --at REV release docs/guide.pdf` | Approve the version in a particular outgoing commit. `--remove` withdraws that file approval. |
@@ -50,7 +50,7 @@ The version 1 manifest is `extensions/telonion.json` in the hub’s state folder
 
 Use `-C DIR` to select a repository. A destination needs a remote name made of letters, digits, dots, underscores, or hyphens, starting with a letter or digit, and one push URL. Give separate endpoints separate names. An address pushed directly is not a named approval. Telonion binds Git's effective push URL, including push URL rewrites. Local paths bind to their resolved location. Approval identifies a configured endpoint; it does not establish the server's ownership or visibility.
 
-File approvals bind the remote name, endpoint, repository-relative path, and full Git blob ID. A rename, a new version, or a change of destination needs its own approval. Every outgoing version counts, even if a later commit deletes it. Approval covers only the name-only inspection; all other rules still apply. The bindings live in the repository's Git config (`telonion.destination` and `telonion.approvedFile`), shared by its worktrees. Endpoint and file identities are stored as hashes. Repositories without destination rules keep their existing push policy.
+File approvals bind the remote name, endpoint, repository-relative path, and full Git blob ID. A rename, a new version, or a change of destination needs its own approval. Every outgoing version counts, even if a later commit deletes it. Approval cannot clear a readable content finding. The bindings live in the repository's Git config (`telonion.destination` and `telonion.approvedFile`), shared by its worktrees. Endpoint and file identities are stored as hashes. Repositories without destination rules keep their existing endpoint policy.
 
 ## Inspect a publish directory
 
@@ -92,14 +92,14 @@ The publisher stages and freezes the directory, inspects it, gets human approval
 
 ## Inspection receipts
 
-The hook and live preview report what they read, which destination rule applied, the number of file versions checked by name only, and any missing approvals. For example:
+The hook and live preview report what they read, which destination rule applied, the number of opaque file versions, and any missing approvals. The version 1 Git receipt retains `name_only` as the count of these versions, including external pointers. For example:
 
 ```text
 Telonion: the push to release is stopped
   2 commits, 34 added lines, and 1 new file name read
   28f49da docs/guide.pdf: this version has no approval for release
   approved destination (release)
-  1 file version checked by name only
+  1 opaque file version; readable blob text checked
 ```
 
 `telonion check --live --receipt` saves the decision for one preview. Setting `TELONION_RECEIPT=1` saves receipts for both `telonion check --live` and `git push`. Directory checks require the `--receipt` flag to save a receipt.
@@ -128,7 +128,7 @@ a GitHub token: 3441baa conf.py:1: [credential]
 
 ## The word list
 
-One pattern a line: a regular expression, in which capitals and small letters match alike. A line that is not a valid expression is read as plain text. `allow: <pattern>` marks text that may appear though it holds a word, and a line that starts with `#` is a note. The list lives outside every repository, at the first of these that is set:
+One pattern a line in UTF-8, with or without a byte-order mark. Invalid UTF-8 or a NUL makes the list unreadable. A pattern is a regular expression, in which capitals and small letters match alike. A line that is not a valid expression is read as plain text. An `allow: <pattern>` match permits only blocked matches it entirely contains in the original text. A line that starts with `#` is a note. The list lives outside every repository, at the first of these that is set:
 
 1. `$TELONION_WORDS`;
 2. `git config telonion.words` (the repository's setting, then the global one);
@@ -138,7 +138,7 @@ A relative `telonion.words` Git setting starts at the selected worktree root, or
 
 `telonion words --init` makes the list, readable by you alone. `telonion words` counts its lines and never prints them.
 
-A list selected by an environment variable or Git setting is required. If it disappears, pushes, commits with the checks enabled, and checks stop. On an installation with no selected or default list, the credential checks still run.
+A list selected by an environment variable or Git setting is required. If it disappears, pushes, commits with the checks enabled, and checks stop. Without a selected or default list, ordinary credential-only checks still run. A Git release destination always requires at least one private-word pattern. To require particular list sources for all inspections, including publish directories, use `git config --local --add telonion.requiredWordList main` or `repository` (repeat for both). A missing required source, no blocking patterns in the required policy, or an unknown source name makes policy unavailable.
 
 A repository can also keep a list of its own, among git's own files, so it is never committed: `.git/info/telonion-words`, shared by the repository's worktrees. Its patterns add to the main list, and its `allow:` lines apply to that repository alone, so one project's ordinary words can pass there without passing everywhere. `telonion words --init --here` makes it.
 
@@ -152,9 +152,13 @@ For a prepared directory, a repository's own list or a file it includes can cont
 
 The standard Git LFS pre-push hook uploads objects to a separate service. Telonion recognizes its `git lfs pre-push` invocation as a transfer hook; identify other upload hooks with `git config --local telonion.transferHook true`. Without destination rules, a transfer hook runs only after the Git inspection passes. With destination rules, a recognized transfer hook or an outgoing LFS pointer holds the push: Git endpoint approval cannot authorize that separate transfer. Approving a pointer as a file cannot release it. Custom hooks are trusted local programs; Telonion does not sandbox them.
 
-`telonion status` checks the wrapper text, execute permission, Python executable, and readable launcher. A 0.4 wrapper still calls the current inspector. `install --update` refreshes it and updates commit hooks only where installed. `uninstall` restores the repository's hooks. `install` leaves `core.hooksPath` alone.
+`telonion status` checks the wrapper text, execute permission, Python executable, and readable launcher. A 0.4 wrapper still calls the current inspector. `install --update` refreshes it and updates commit hooks only where installed. An executable hook retained or adopted by installation is recorded under `telonion.requiredHook` in local Git config. Its absence or loss of execute permission stops its operation; the live preview checks for it without running it. Installation preserves the original hook until the replacement is ready. `uninstall` restores the repository's hooks. `install` leaves `core.hooksPath` alone.
+
+`install --pin` copies the command and its runtime files to `~/.local/share/telonion/releases/` and records their digest in the repository's `telonion.hookRelease`. The wrapper verifies that copy before running its launcher; the live preview uses the same copy. Missing or changed files stop inspection. Run `install --pin --update` from a tested version to select it without adding commit hooks. An install without `--pin` retains the selected version.
 
 `status --strict` exits `1` when any selected path is not a repository, selected word policy cannot be read, the pre-push hook is not in place, commit hooks are not in place while commit checking is enabled, or an approved endpoint has changed or is unavailable. `telonion.checkCommits false` makes the commit hooks optional. No private word list is required for credential-only operation. Without `--strict`, `status` remains a report; an operational error still exits `2`.
+
+`status --release REMOTE` checks readiness for a release push: the named endpoint must be approved in release mode, private-word patterns available, the push wrapper current, any pin verified, and enrolled chained hooks executable. Add `--strict` to require commit hooks as well when commit checking is enabled. A health failure exits `1`; unreadable Git settings or malformed approval records are operational errors (exit `2`).
 
 A repository that holds private words on purpose, and is never made public, can turn the commit check off: `git config telonion.checkCommits false`. Its pushes are still read.
 
@@ -171,7 +175,7 @@ Telonion was called Push Gate until version 0.4.0. Nothing it set up under that 
 
 ## What it does not do
 
-- It reads added text, not text rendered inside documents or media. Git-classified binary changes and common document, archive, and media formats are reported as name-only. An LFS pointer is not its payload.
+- Git checks added text and the readable UTF-8 spans of changed opaque blobs, both staged and committed. It does not render media or unpack documents. Unreadable portions still require file approval at release destinations. An LFS pointer is not its payload.
 - A submodule pointer names a commit in another repository, which needs its own inspection. The live preview does not recurse into submodules. A release push that adds or updates a submodule pointer is held; `telonion approve` cannot clear it.
 - A hook guards against accidents, not intent: `git push --no-verify` and `git commit --no-verify` skip it.
 - The commit check runs when `git commit` makes a commit; when `git merge` makes one, only its message is read. A commit that another command makes, such as `git rebase`, `git cherry-pick`, or `git am`, may not be read until the push, which reads every commit.

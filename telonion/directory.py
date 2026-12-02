@@ -1,15 +1,13 @@
 """Inspect the bytes of a prepared directory for a direct publisher. No index, remote, or uploader is involved."""
-import codecs
 import errno
 import hashlib
-import io
 import os
-import re
 import stat
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from . import fingerprint
+from .content import scan_stream
 from .destinations import (PUBLISH_DESTINATION, PUBLISH_FILE, publish_approvals, publish_key, publish_repository,
                            set_publish_approval)
 from .receipts import receipt_folder, save_receipt
@@ -88,61 +86,17 @@ def _text_reasons(text, words, exact=True):
         yield 'credential'
 
 
-_NON_TEXT = re.compile(r'[\x00-\x08\x0e-\x1f\x7f\udc80-\udcff]+')
-_LINE_OR_GAP = re.compile(r'\n|' + _NON_TEXT.pattern)
-
-
-def _hashed_blocks(stream, digest):
-    """Yield the bytes as they are hashed, with one empty block to finish the decoder."""
-    while True:
-        block = stream.read(128 * 1024)
-        digest.update(block)
-        yield block
-        if not block:
-            break
-
-
 def read_file(parent, name, info, *, inspect=False, words=None):
     """Scan each contiguous text span. Only an intact line can use a publish-exact entry."""
     digest, first = hashlib.sha256(), {}
     binary = bool(OPAQUE_NAME.search(os.fsdecode(name)))
-    # Surrogate escapes distinguish invalid bytes from a literal replacement character.
-    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder('utf-8')('surrogateescape'), True)
-    at_start, intact, line_number, pending = True, True, 1, []
-
-    def check_span(exact):
-        if pending:
-            for reason in _text_reasons(''.join(pending), words, exact):
-                first.setdefault(reason, line_number)
-            pending.clear()
+    def check_span(text, line_number, exact):
+        for reason in _text_reasons(text, words, exact):
+            first.setdefault(reason, line_number)
 
     with _opened(parent, name, info, directory=False) as fd, open(fd, 'rb', closefd=False) as stream:
-        for block in _hashed_blocks(stream, digest):
-            if binary and not inspect:           # approval needs only the remaining bytes for the digest
-                continue
-            text = decoder.decode(block, final=not block)
-            if at_start and text:
-                text = text.removeprefix('\ufeff')
-                at_start = False
-            if not inspect:
-                binary = bool(_NON_TEXT.search(text))
-                continue
-            start = 0
-            for boundary in _LINE_OR_GAP.finditer(text):
-                if boundary.start() > start:
-                    pending.append(text[start:boundary.start()])
-                newline = text[boundary.start()] == '\n'
-                check_span(intact and newline)
-                if newline:
-                    line_number += 1
-                else:
-                    binary = True
-                intact = newline
-                start = boundary.end()
-            if start < len(text):
-                pending.append(text[start:])
-        check_span(intact)
-        if stream.tell() != info.st_size:
+        binary, size = scan_stream(stream, check_span if inspect else None, binary=binary, digest=digest)
+        if size != info.st_size:
             raise DirectoryError('directory_changed')
     return digest.digest(), binary, first
 

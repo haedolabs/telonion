@@ -17,6 +17,7 @@ import re
 import subprocess
 
 from . import fingerprint, short_path
+from .content import scan_stream
 
 ZERO = '0' * 40
 EXCERPT = 160                                      # characters of a line shown with a hit, after masking
@@ -46,13 +47,16 @@ def config(repo, key, *kind, git_env=None):
     """A git setting as the repository sees it (its own, then the global one): every value, [] when it is unset.
     For a folder that does not exist, the global setting alone."""
     where = ['-C', repo] if repo and (git_env is not None or os.path.isdir(repo)) else []
-    r = subprocess.run(['git', *where, 'config', '-z', *kind, '--get-all', key], capture_output=True, text=True,
+    r = subprocess.run(['git', *where, 'config', '-z', *kind, '--get-all', key], capture_output=True,
                        stdin=subprocess.DEVNULL, env=git_env)
     if r.returncode == 1:
         return []
-    if r.returncode:
+    if r.returncode or not r.stdout.endswith(b'\0'):
         raise GitError('git settings could not be read')
-    return r.stdout.split('\0')[:-1]
+    try:
+        return r.stdout[:-1].decode('utf-8').split('\0')
+    except UnicodeError:
+        raise GitError('git settings could not be read') from None
 
 
 # The name before Telonion was Push Gate: its settings (pushgate.*), variables ($PUSHGATE_*), and files
@@ -131,8 +135,11 @@ class ListError(OSError):
 
 
 def _lines(path):
-    with open(path, encoding='utf-8', errors='replace') as f:
-        return f.read().split('\n')
+    with open(path, encoding='utf-8-sig') as f:
+        text = f.read()
+    if '\0' in text:
+        raise UnicodeError('unexpected NUL in word list')
+    return text.split('\n')
 
 
 def _publish_exact(value, where):
@@ -168,6 +175,8 @@ class Words:
             lines = _lines(path)
         except FileNotFoundError:
             return None
+        except UnicodeError:
+            raise ListError(f'{label or "word list"}: expected UTF-8 text') from None
         words, allows, seen, given = [], [], {os.path.realpath(path)}, [0, 0]    # given: by included files
         publish_exact = set()
 
@@ -219,6 +228,8 @@ class Words:
                 lines = _lines(file)
             except FileNotFoundError:
                 raise ListError(f'{where}: the file it includes is not there') from None
+            except UnicodeError:
+                raise ListError(f'{where}: the file it includes is not UTF-8 text') from None
             except OSError as e:
                 raise ListError(f'{where}: the file it includes could not be read '
                                 f'({e.strerror or type(e).__name__})') from None
@@ -236,10 +247,19 @@ class Words:
 
     def spans(self, text):
         """Where the list's words are in `text`, leaving out text an allow pattern covers: [(start, end)]."""
-        filled = text
-        for a in self.allows:                      # allowed text becomes spaces of its own length: places stay put
-            filled = a.sub(lambda m: ' ' * len(m.group(0)), filled)
-        return [(m.start(), m.end()) for w in self.words for m in w.finditer(filled) if m.end() > m.start()]
+        blocked = [m.span() for pattern in self.words for m in pattern.finditer(text) if m.end() > m.start()]
+        if not blocked or not self.allows:
+            return blocked
+        allowed = iter(sorted(m.span() for pattern in self.allows for m in pattern.finditer(text)))
+        interval = next(allowed, None)
+        result, furthest = [], 0
+        for start, end in sorted(blocked):
+            while interval is not None and interval[0] <= start:
+                furthest = max(furthest, interval[1])
+                interval = next(allowed, None)
+            if furthest < end:
+                result.append((start, end))
+        return result
 
 
 def own_words_path(repo='.'):
@@ -262,7 +282,7 @@ def _own_list(common):
     return old if not os.path.lexists(new) and os.path.lexists(old) else new
 
 
-def read_words(repo='.', *, common=None, git_env=None, on_pattern=None):
+def read_words(repo='.', *, common=None, git_env=None, on_pattern=None, require_repo=True):
     """The main list (words_path) and the repository's own (own_words_path), read as one, or None when neither
     exists. A list that exists and cannot be read raises OSError: a list that exists is never skipped."""
     selected = _selected_words(repo, git_env)
@@ -270,10 +290,27 @@ def read_words(repo='.', *, common=None, git_env=None, on_pattern=None):
     main = Words.read(path, 'main word list', on_pattern=on_pattern)
     if main is None and (selected is not None or os.path.lexists(path)):
         raise ListError('the configured word list is missing')
+    if common is None and require_repo:
+        try:
+            common = os.fsdecode(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir',
+                                     binary=True, env=git_env).removesuffix(b'\n'))
+        except GitError:
+            raise ListError('the repository word-list location could not be read') from None
+        if not common:
+            raise ListError('the repository word-list location could not be read')
     own_path = _own_list(common) if common is not None else own_words_path(repo)
     own = Words.read(own_path, 'repository word list', repository=True, on_pattern=on_pattern) if own_path else None
     if own is None and own_path and os.path.lexists(own_path):
         raise ListError("the repository's word list could not be read")
+    required = set(config(repo, 'telonion.requiredWordList', git_env=git_env))
+    if required - {'main', 'repository'}:
+        raise ListError('invalid required word-list setting')
+    sources = {'main': main, 'repository': own}
+    for name, source in sources.items():
+        if name in required and source is None:
+            raise ListError(f'the required {name} word list is missing')
+    if required and not any(sources[name].words for name in required):
+        raise ListError('the required word lists contain no private-word patterns')
     if main is None or own is None:
         return main or own
     return main.joined(own)
@@ -498,11 +535,11 @@ class _Reading:
         self.credits = []
         self.private, self.credentials, self.code = [], [], []
 
-    def look(self, where, text, key, credentials=True):
+    def look(self, where, text, key):
         if self.words is not None and ('p', key) not in self.seen and self.words.spans(text):
             self.seen.add(('p', key))
             self.private.append((self.clean(where), _excerpt(self.clean(text))))
-        what = credential_spans(text)[0] if credentials else None
+        what = credential_spans(text)[0]
         if what and ('c', key) not in self.seen:
             self.seen.add(('c', key))
             self.credentials.append((self.clean(where), what, _excerpt(self.clean(text))))
@@ -584,7 +621,7 @@ def _batch_objects(repo, oids, kind):
         raise GitError('unexpected data after the requested Git objects')
 
 
-def commit_records(repo, shas):
+def commit_records(repo, shas, on_mergetag=None):
     """Let Git format identities and abbreviations. Read the message from the original object, in its encoding."""
     if not shas:
         return
@@ -596,38 +633,100 @@ def commit_records(repo, shas):
     for index, (oid, raw) in enumerate(_batch_objects(repo, shas, 'commit')):
         start = index * 5
         full, short, author, committer, encoding = fields[start:start + 5]
-        _, separator, message = raw.partition(b'\n\n')
+        headers, separator, message = raw.partition(b'\n\n')
         if full != oid or not short or not oid.startswith(short) or not separator:
             raise GitError('a commit could not be read')
         try:
             body = message.decode(encoding or 'utf-8', 'replace')
         except (LookupError, ValueError):
             raise GitError('a commit message could not be decoded') from None
+        if on_mergetag is not None:
+            for index_tag, match in enumerate(re.finditer(rb'^mergetag ([^\n]*(?:\n [^\n]*)*)', headers, re.M), 1):
+                text = match[1].replace(b'\n ', b'\n').decode('utf-8', 'replace')
+                on_mergetag(f'commit {short} embedded tag {index_tag}', text)
         yield oid, short, author, committer, body.replace('\r\n', '\n').replace('\r', '\n')
 
 
-def lfs_pointers(repo, blobs):
-    """Recognize the pointer in the committed blob, even on a rename or a change only to its object ID."""
+def blob_sizes(repo, blobs):
     if not blobs:
-        return set()
+        return {}
+    blobs = list(blobs)
     sizes = git(repo, 'cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)',
-                stdin=''.join(oid + '\n' for oid in blobs))
-    small = []
-    for line in sizes.splitlines():
+                stdin=''.join(oid + '\n' for oid in blobs)).splitlines()
+    if len(sizes) != len(blobs):
+        raise GitError('the changed file inventory was incomplete')
+    result = {}
+    for oid, line in zip(blobs, sizes):
         fields = line.split()
-        if len(fields) != 3 or fields[1] != 'blob' or not fields[2].isdigit():
+        if len(fields) != 3 or fields[:2] != [oid, 'blob'] or not fields[2].isdigit():
             raise GitError('a changed file could not be read')
-        if len(_LFS_VERSIONS[0]) <= int(fields[2]) <= 1024:
-            small.append(fields[0])
+        result[oid] = int(fields[2])
+    return result
+
+
+def _pointer_ids(repo, sizes):
+    small = [oid for oid, size in sizes.items() if min(map(len, _LFS_VERSIONS)) <= size <= 1024]
     return {oid for oid, body in _batch_objects(repo, small, 'blob')
-            if body.partition(b'\n')[0].rstrip(b'\r') in _LFS_VERSIONS}
+             if body.partition(b'\n')[0].rstrip(b'\r') in _LFS_VERSIONS}
 
 
-def file_versions(repo, feed, clean):
+def lfs_pointers(repo, blobs):
+    return _pointer_ids(repo, blob_sizes(repo, blobs))
+
+
+def _binary_blobs(repo, objects, sizes):
+    """Git's text classification is a diff choice. Check the full bytes of its remaining text candidates."""
+    binary = set()
+    if not objects:
+        return binary
+    with subprocess.Popen(['git', '--no-replace-objects', '-C', repo, 'cat-file', '--batch'], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        with proc.stdin, proc.stdout:
+            for oid in objects:
+                name = oid.encode('ascii')
+                proc.stdin.write(name + b'\n')
+                proc.stdin.flush()
+                expected = sizes[oid]
+                if proc.stdout.readline(128) != name + b' blob ' + str(expected).encode('ascii') + b'\n':
+                    raise GitError('a changed file could not be read')
+                opaque, size = scan_stream(proc.stdout, length=expected)
+                if size != expected or proc.stdout.read(1) != b'\n':
+                    raise GitError('a changed file was not read in full')
+                if opaque:
+                    binary.add(oid)
+            proc.stdin.close()
+            if proc.stdout.read(1) or proc.wait():
+                raise GitError('the changed file inventory was incomplete')
+    return binary
+
+
+def _inspect_blob(repo, oid, expected_size, place, found):
+    private = credential = False
+
+    def visit(text, number, intact):
+        nonlocal private, credential
+        if not private and found.words and found.words.spans(text):
+            found.private.append((f'{place}:{number}', '[private]'))
+            private = True
+        if not credential:
+            what = credential_spans(text)[0]
+            if what:
+                found.credentials.append((f'{place}:{number}', what, '[credential]'))
+                credential = True
+
+    with subprocess.Popen(['git', '--no-replace-objects', '-C', repo, 'cat-file', 'blob', oid],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        with proc.stdout:
+            _, size = scan_stream(proc.stdout, visit)
+        if proc.wait() or size != expected_size:
+            raise GitError('a changed file was not read in full')
+
+
+def file_versions(repo, found, *diff, feed=None):
     """Changed (path, object) pairs whose contents a line diff cannot inspect. Use Git's binary
     classification, including attributes. Turning off rename detection here gives a new path its own decision."""
-    raw = git(repo, 'diff-tree', '--stdin', '--root', '-m', '-r', '--no-renames', '--raw', '--numstat',
-              '--no-abbrev', '--no-ext-diff', '--no-textconv', '-z', binary=True, stdin=feed.encode('ascii'))
+    raw = git(repo, *diff, '-r', '--no-renames', '--raw', '--numstat', '--no-abbrev', '--no-ext-diff',
+              '--no-textconv', '--ignore-submodules=none', '-z', '--', binary=True, stdin=feed)
     records = iter(raw.split(b'\0'))
     versions, binary, submodules, changed = {}, set(), set(), {}
     commit = ''
@@ -648,7 +747,11 @@ def file_versions(repo, feed, clean):
         elif re.fullmatch(rb'[a-f0-9]{40}(?:[a-f0-9]{24})?', entry):
             commit = entry.decode('ascii')
             changed = {}
-    pointers = lfs_pointers(repo, {oid for path, oid in versions if (path, oid) not in submodules})
+    sizes = blob_sizes(repo, {oid for path, oid in versions if (path, oid) not in submodules})
+    pointers = _pointer_ids(repo, sizes)
+    candidates = {oid for path, oid in versions.keys() - binary - submodules if not OPAQUE_NAME.search(path)}
+    binary_content = _binary_blobs(repo, candidates - pointers, sizes)
+    inspected = set()
     opaque = []
     for key, sha in versions.items():
         path, oid = key
@@ -656,11 +759,15 @@ def file_versions(repo, feed, clean):
             kind = 'LFS'
         elif key in submodules:
             kind = 'submodule'
-        elif key in binary or OPAQUE_NAME.search(path):
+        elif key in binary or oid in binary_content or OPAQUE_NAME.search(path):
             kind = 'file'
         else:
             continue
-        opaque.append((clean(path), fingerprint(path, oid), sha, kind))
+        safe_path = found.clean(path)
+        if kind != 'submodule' and oid not in inspected:
+            _inspect_blob(repo, oid, sizes[oid], (sha[:7] + ' ' if sha else '') + safe_path, found)
+            inspected.add(oid)
+        opaque.append((safe_path, fingerprint(path, oid), sha, kind))
     return opaque
 
 
@@ -712,14 +819,20 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
 
     shas = commits(repo, tips, stop)
     feed = ''.join(s + '\n' for s in shas)
+    opaque = []
     if shas:
         _walk(git(repo, 'diff-tree', '--stdin', '-m', '-r', '--root', *_DIFF, binary=True, stdin=feed.encode('ascii')),
               added, named)
-        for oid, short, author, committer, body in commit_records(repo, shas):
+
+        def embedded(where, text):
+            found.look_message(where, text, ('mergetag', where))
+
+        for oid, short, author, committer, body in commit_records(repo, shas, embedded):
             out['commits'] += 1
-            found.look(f'commit {short} author', author, ('author', author), credentials=False)
-            found.look(f'commit {short} committer', committer, ('committer', committer), credentials=False)
+            found.look(f'commit {short} author', author, ('author', author))
+            found.look(f'commit {short} committer', committer, ('committer', committer))
             found.look_message(f'commit {short}', body, ('message', oid))
+        opaque = file_versions(repo, found, 'diff-tree', '--stdin', '--root', '-m', feed=feed.encode('ascii'))
     tag_tips = tips + list(tag_refs or ())
     if tag_refs is None and shas:                   # an offline estimate includes tags that might follow these commits
         sent = set(shas)
@@ -737,7 +850,7 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
     if credit_check is not None:
         out['credits'] = found.credits
     return dict(out, private=found.private, credentials=found.credentials, code=found.code,
-                opaque=file_versions(repo, feed, found.clean) if shas else [])
+                 opaque=opaque)
 
 
 # What the next commit adds.
@@ -771,9 +884,10 @@ def read_commit(repo, words=None, staged=True, message=None):
         except GitError:                           # no commit yet: what is staged is read against nothing
             base = git(repo, 'hash-object', '-t', 'tree', '--stdin', stdin='').strip()
         _walk(git(repo, 'diff-index', '--cached', *_DIFF, base, binary=True), added, named)
+        file_versions(repo, found, 'diff-index', '--cached', base)
         for who in ('author', 'committer'):
             ident = _IDENT_DATE.sub('', git(repo, 'var', f'GIT_{who.upper()}_IDENT').strip())
-            found.look(who, ident, (who, ident), credentials=False)
+            found.look(who, ident, (who, ident))
     if message is not None:
         for line in message.split('\n'):
             found.look('commit message', line, ('message', line))

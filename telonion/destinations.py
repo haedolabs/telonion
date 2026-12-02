@@ -94,8 +94,10 @@ def describe_destinations(repo):
 
 
 def approved_files(repo, git_env=None):
-    return {value for value in config(repo, 'telonion.approvedFile', '--local', git_env=git_env)
-            if _HASH.fullmatch(value)}
+    values = set(config(repo, 'telonion.approvedFile', '--local', git_env=git_env))
+    if not all(_HASH.fullmatch(value) for value in values):
+        raise GitError('the release file approvals could not be read')
+    return values
 
 
 # Direct-publish approvals live in separate local settings. The Git hook never consults them.

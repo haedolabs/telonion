@@ -5,11 +5,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
-from . import NAME, count, credits, fingerprint, listed, short_path
+from . import NAME, count, credits, fingerprint, listed, runtime, short_path
 from .destinations import approved_files, destinations, endpoint, label, named_endpoint
 from .receipts import inspection_record, save_receipt
-from .scan import (OBJECT_ID, OLD, GitError, ListError, advertised, cleaner, config, env, own_words_path, present,
+from .scan import (OBJECT_ID, OLD, GitError, ListError, advertised, cleaner, config, env, git, own_words_path, present,
                    read_commit, read_push, read_words, setting, words_path)
 
 HOOKS = ('pre-push', 'pre-commit', 'commit-msg')
@@ -41,11 +42,28 @@ def _ancestor(repo, older, newer):
     return r.returncode == 0
 
 
-def run_first(path, argv, stdin=None):
+def _executable(path):
+    return bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
+
+
+def required_hooks(repo):
+    names = set(config(repo, 'telonion.requiredHook', '--local'))
+    if names.difference(HOOKS):
+        raise GitError('the required hook settings could not be read')
+    return names
+
+
+def _check_chain(path, required):
+    if required and not _executable(path):
+        raise GitError('a required chained hook is missing or not executable')
+
+
+def run_first(path, argv, stdin=None, *, required=False):
     """The repository's own hook, run as git runs one: the same arguments, the same input (`stdin`, or what this
     process was given), and its output where git's goes. -> its exit code, or None when there is none to run (git
     skips a hook file that is not executable, and so does this)."""
-    if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+    _check_chain(path, required)
+    if not required and not _executable(path):
         return None
     path = os.path.abspath(path)
     try:
@@ -128,12 +146,11 @@ def _read_updates(repo, refs, remote, url, words, stops, notes):
     return reading
 
 
-def _check_files(repo, r, name, key, mode, stops, notes):
+def _check_files(r, name, key, mode, approvals, stops, notes):
     opaque = r['opaque']
     if not opaque:
         return
-    notes.append(f"{count(len(opaque), 'file version')} checked by name only")
-    approvals = approved_files(repo) if mode == 'release' else set()
+    notes.append(f"{count(len(opaque), 'opaque file version')}; readable blob text checked")
     approved = 0
     for path, version, sha, kind in opaque:
         if kind == 'LFS' and mode:
@@ -202,10 +219,13 @@ def inspect_push(argv, refs, repo, first=None, preview=False):
     try:
         rules = destinations(repo)
         policy = 'unapproved' if rules else 'default'
+        required = 'pre-push' in required_hooks(repo)
+        _check_chain(first, required)
+        check_pinned_hook(repo)
         transfer = transfer_hook(repo, first)
         deferred = bool(rules) or transfer
         if not preview and not deferred:
-            own = run_first(first, argv, refs)
+            own = run_first(first, argv, refs, required=required)
             if own:
                 code = own
                 stops.append(('hook', f"this repository's own pre-push check ({CHAINED}) stopped the push, "
@@ -227,14 +247,17 @@ def inspect_push(argv, refs, repo, first=None, preview=False):
                 if mode:
                     policy = mode
                     notes.append(f'approved destination ({mode})')
+                if mode == 'release' and not (words and words.words):
+                    raise GitError('the release requires a private-word policy with blocking patterns')
+                approvals = approved_files(repo) if mode == 'release' else set()
                 r = _read_updates(repo, refs, remote, url, words, stops, notes)
                 notes += more
                 stops += _hits(r)
-                _check_files(repo, r, name, key, mode, stops, notes)
+                _check_files(r, name, key, mode, approvals, stops, notes)
                 if mode and transfer:
                     stops.append(('transfer', 'the separate upload hook has no destination approval'))
         if not stops and not preview and deferred:
-            own = run_first(first, argv, refs)
+            own = run_first(first, argv, refs, required=required)
             if own:
                 code = own
                 stops.append(('hook', "the repository's own pre-push hook stopped the push after inspection"))
@@ -268,10 +291,11 @@ def commit_hook(name, argv, repo=None, first=None):
     stops the commit, nothing is read. Nothing is read either when the repository's telonion.checkCommits is false.
     -> (code, lines): 0 lets the commit go."""
     chained = f'{name}.chained'
-    own = run_first(first, argv)
+    repo = repo or os.getcwd()
+    check_pinned_hook(repo)
+    own = run_first(first, argv, required=name in required_hooks(repo))
     if own:
         return own, [f"{NAME}: this repository's own {name} check ({chained}) stopped the commit, so {NAME} did not read it"]
-    repo = repo or os.getcwd()
     if setting(repo, 'checkCommits', '--type=bool')[-1:] == ['false']:
         return 0, ([f'{NAME}: the commit check is off in this repository (telonion.checkCommits)']
                    if name == 'pre-commit' else [])
@@ -341,19 +365,20 @@ def hook_path(repo, name='pre-push'):
     return paths[name] if paths else None
 
 
-def hook_body(name='pre-push'):
+def hook_body(name='pre-push', release=None):
     """The hook Telonion writes as `name`."""
+    command = shlex.join(runtime.command(PY, release) if release else [PY, LAUNCHER])
     if name == 'pre-push':
         return ('#!/bin/sh\n'
                 f'# {MARK} (written by telonion install): every push from this repository is read before it leaves.\n'
                 f'# The repository keeps its own pre-push hook beside this file as {CHAINED}.\n'
-                f'exec {shlex.quote(PY)} {shlex.quote(LAUNCHER)} hook --first "$(dirname "$0")/{CHAINED}" -- "$@"\n')
+                f'exec {command} hook --first "$(dirname "$0")/{CHAINED}" -- "$@"\n')
     what = {'pre-commit': 'what each commit adds is read before the commit is made',
             'commit-msg': "each commit's message is read before the commit is made"}[name]
     return ('#!/bin/sh\n'
             f'# {mark(name)} (written by telonion install): {what}.\n'
             f'# A {name} hook the repository had of its own runs first: {name}.chained, beside this file.\n'
-            f'exec {shlex.quote(PY)} {shlex.quote(LAUNCHER)} hook --as {name} --first "$(dirname "$0")/{name}.chained" '
+            f'exec {command} hook --as {name} --first "$(dirname "$0")/{name}.chained" '
             f'-- "$@"\n')
 
 
@@ -368,29 +393,46 @@ def _read(path):
 _NEEDS_UPDATE = ('out of date', 'not executable', 'command unavailable')
 
 
-def _command_available():
+def _command_available(launcher=None):
+    launcher = launcher or LAUNCHER
     return (os.path.isfile(PY) and os.access(PY, os.X_OK) and
-            os.path.isfile(LAUNCHER) and os.access(LAUNCHER, os.R_OK))
+            os.path.isfile(launcher) and os.access(launcher, os.R_OK))
 
 
-def hook_kind(path, name):
+def check_pinned_hook(repo):
+    release = runtime.configured(repo)
+    if release and (not runtime.verified(release) or not os.path.samefile(LAUNCHER, runtime.launcher(release))):
+        raise GitError('the hook command does not match the pinned installation')
+
+
+def hook_kind(path, name, release=None):
     text = _read(path)
     if text is None:
         return 'none'
-    if text != hook_body(name):
-        return 'out of date' if mark(name) in text or old_mark(name) in text else "another tool's"
+    if mark(name) not in text and old_mark(name) not in text:
+        return "another tool's"
+    try:
+        expected = hook_body(name, release)
+    except (OSError, UnicodeError):
+        return 'command unavailable'
+    if text != expected:
+        return 'out of date'
     if not os.access(path, os.X_OK):
         return 'not executable'
-    return 'in place' if _command_available() else 'command unavailable'
+    return 'in place' if _command_available(runtime.launcher(release) if release else LAUNCHER) else 'command unavailable'
 
 
-def _write_hook(path, name='pre-push'):
+def _write_hook(path, name='pre-push', release=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.telonion-new'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        f.write(hook_body(name))
-    os.chmod(tmp, 0o755)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.telonion-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(hook_body(name, release))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _hooks(names):
@@ -408,11 +450,15 @@ def state(repo):
     if paths is None:
         return dict(hook='not a repository', path=None, chained=False, hooks={}, remotes=[], hooks_path=None,
                     commits=False)
-    hooks = {n: dict(hook=hook_kind(p, n), path=p, chained=os.path.lexists(p + '.chained')) for n, p in paths.items()}
+    release = runtime.configured(repo)
+    required = required_hooks(repo)
+    hooks = {n: dict(hook=hook_kind(p, n, release), path=p, chained=os.path.lexists(p + '.chained'),
+                     chain_missing=n in required and not _executable(p + '.chained')) for n, p in paths.items()}
     remotes = subprocess.run(['git', '-C', repo, 'remote'], capture_output=True, text=True,
                              stdin=subprocess.DEVNULL).stdout.split()
     hooks_path = config(repo, 'core.hooksPath')
-    return dict(hooks['pre-push'], hooks=hooks, remotes=remotes, hooks_path=hooks_path[-1] if hooks_path else None,
+    return dict(hooks['pre-push'], hooks=hooks, release=release, verified=not release or runtime.verified(release),
+                remotes=remotes, hooks_path=hooks_path[-1] if hooks_path else None,
                 commits=setting(repo, 'checkCommits', '--type=bool')[-1:] != ['false'], old=old_names(repo),
                 transfer=transfer_hook(repo, paths['pre-push'] + '.chained'))
 
@@ -454,7 +500,7 @@ def move_old_names(repo):
     return moved
 
 
-def install(repo, update=False):
+def install(repo, update=False, pin=False):
     """Telonion's hooks written into `repo`: pre-push, pre-commit, and commit-msg. A hook of one of those names that
     the repository has of its own is kept beside Telonion's as <name>.chained. Nothing is
     written when core.hooksPath sends git to a shared folder, or when another tool's hook stands where Telonion's
@@ -470,17 +516,29 @@ def install(repo, update=False):
                        f'uses it, so nothing was written. A pre-push, pre-commit, or commit-msg hook there can run: '
                        f'{shlex.quote(PY)} {shlex.quote(LAUNCHER)} hook --as <its name> -- "$@"')
     for n, h in s['hooks'].items():
+        if h['chain_missing']:
+            return False, f'restore the required {n}.chained hook and its execute permission first'
         if h['hook'] == "another tool's" and h['chained'] and _read(h['path'] + '.chained') != _read(h['path']):
             return False, (f"another tool's {n} hook is at {h['path']}, and the {n}.chained beside it is a different "
                            f'one: look at both, keep the one this repository needs as {n}.chained, then run telonion '
                            f'install again')
+    release = runtime.pin() if pin else s['release']
+    if release and not runtime.verified(release):
+        return False, 'the pinned hook installation does not match its digest'
+    if release != s['release']:
+        git(repo, 'config', '--local', 'telonion.hookRelease', release)
     written = []
     for n, h in s['hooks'].items():
-        if h['hook'] == 'in place' or (update and n != 'pre-push' and h['hook'] not in _NEEDS_UPDATE):
+        if update and n != 'pre-push' and h['hook'] not in ('in place', *_NEEDS_UPDATE):
             continue
+        chain = h['path'] + '.chained'
         if h['hook'] == "another tool's" and not h['chained']:
-            os.replace(h['path'], h['path'] + '.chained')   # the same name, beside: its mode and contents unchanged
-        _write_hook(h['path'], n)                  # (or its tool wrote the same hook again: it stays chained)
+            os.link(h['path'], chain, follow_symlinks=False)
+        if _executable(chain):
+            git(repo, 'config', '--local', '--fixed-value', '--replace-all', 'telonion.requiredHook', n, n)
+        if h['hook'] == 'in place' and release == s['release']:
+            continue
+        _write_hook(h['path'], n, release)
         written.append(n)
     folder = short_path(os.path.dirname(s['path']))
     present = [n for n in HOOKS if n in written or s['hooks'][n]['hook'] == 'in place']
@@ -515,15 +573,23 @@ def uninstall(repo):
     if s['path'] is None:
         return False, f'{repo} is not a git repository'
     out, back = [], []
+    if any(h['chain_missing'] for h in s['hooks'].values()):
+        return False, 'restore the required chained hook before uninstalling'
+    required = required_hooks(repo)
     for n, h in s['hooks'].items():
         if h['hook'] in ('in place', *_NEEDS_UPDATE):
-            os.remove(h['path'])
-            out.append(n)
             if h['chained']:
                 os.replace(h['path'] + '.chained', h['path'])
                 back.append(n)
+            else:
+                os.remove(h['path'])
+            out.append(n)
+            if n in required:
+                git(repo, 'config', '--local', '--fixed-value', '--unset-all', 'telonion.requiredHook', n)
     left = [n for n, h in s['hooks'].items() if h['hook'] == "another tool's"]
     stuck = [n for n in left if s['hooks'][n]['chained']]
+    if s['release'] and not stuck:
+        git(repo, 'config', '--local', '--unset-all', 'telonion.hookRelease')
     folder = short_path(os.path.dirname(s['path']))
     words = [f'{_hooks(out)} taken out ({folder})'] if out else []
     if back:

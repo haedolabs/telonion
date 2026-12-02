@@ -23,7 +23,8 @@ def _git_destinations(repo, env, clean, blocked, permitted):
             reason = 'approval withdrawn' if mode == 'removed' else mode
             blocked.append(f'{display} ({reason}).')
     if 'release' in states.values():
-        blocked.append('At release destinations: unapproved name-only file versions and new or updated submodule pointers.')
+        blocked.append('At release destinations: missing private-word patterns, unapproved opaque file versions, '
+                       'and new or updated submodule pointers.')
         total = len(approved_files(repo, env))
         if total:
             permitted.append(f'{count(total, "Git file approval")} on record, '

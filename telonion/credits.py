@@ -31,7 +31,10 @@ def in_push(repo, tips, stop=()):
     """Read just the messages of the outgoing commits and the tag objects among the supplied tips."""
     tips = list(tips)
     found = []
-    for _, short, _, _, body in commit_records(repo, commits(repo, tips, stop)):
+    def embedded(where, text):
+        found.extend(in_message(text, where))
+
+    for _, short, _, _, body in commit_records(repo, commits(repo, tips, stop), embedded):
         found.extend(in_message(body, f'commit {short} message'))
     for _, name, _, body in tag_records(repo, tips):
         found.extend(in_message(body, f'tag {name} message'))

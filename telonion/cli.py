@@ -5,7 +5,7 @@ import os
 import sys
 
 from . import GUI_PORT, NAME, VERSION, count as _count, credits, listed, short_path as _home
-from .destinations import approve_file, describe_destinations, label, set_destination, set_publish_destination
+from .destinations import approve_file, approved_files, destination_states, label, set_destination, set_publish_destination
 from .directory import approve_directory_file, incomplete, inspect_directory
 from .hook import HOOKS, commit_hook, inspect_push, install, prepush, state, template_off, template_on, template_state, uninstall
 from .preview import live_preview
@@ -16,9 +16,10 @@ ABOUT = (f'{NAME} checks Git commits, pushes, and prepared publish directories f
          'Destination and file approvals bind a release to what was inspected.')
 WORDS_HELP = """The word list: $TELONION_WORDS, else `git config telonion.words`, else ~/.config/telonion/words.txt. One
 pattern a line (a regular expression, capitals and small letters alike; a line that is not a valid one is read as plain text),
-`allow: <pattern>` for text that may appear though it holds a word, `include: <path>` for another list read as part of it
+`allow: <pattern>` for a match that contains the whole blocked span, `include: <path>` for another list read as part of it
 (a path from ~, or from the list's own folder; a file it names that is missing or cannot be read stops every push and
-commit), and # for notes. An explicitly selected main list is required; the unconfigured default is optional.
+commit), and # for notes. Lists use UTF-8. An explicitly selected main list is required; the unconfigured default is optional.
+Use telonion.requiredWordList (main or repository, repeatable) to require particular sources for all inspections.
 A relative Git setting starts at the worktree root or bare Git directory. A relative environment path starts in the
 reader's working directory (Git's hook directory for a live preview or push).
 In a repository list, `publish-exact: "text"` permits one complete original line or relative path for directory
@@ -29,7 +30,7 @@ new ones are not set (telonion install moves a repository's over)."""
 TEMPLATE = """# Telonion's private word list. It lives outside every repository, and its lines are never printed.
 # One pattern a line: a regular expression, capitals and small letters alike (a line that is not a valid one is read
 # as plain text).
-# `allow: <pattern>` marks text that may appear though it holds a word. A line that starts with # is a note.
+# An `allow: <pattern>` match permits a blocked span only if it covers the whole span. A line that starts with # is a note.
 # `include: <path>` reads another list as part of this one, under the same rules: a path from ~, or from this file's
 # folder. A file it names that is missing or cannot be read stops every push and every commit.
 """
@@ -146,7 +147,7 @@ def cmd_check(a):
     print(clean(f'{NAME}: offline estimate for {tip}, against {against}: {_count(r["commits"], "commit")}, '
                 f'{_count(r["lines"], "added line")}, and {_count(r["files"], "new file name")}'))
     if r['opaque']:
-        print(f'  {_count(len(r["opaque"]), "file version")} checked by name only')
+        print(f'  {_count(len(r["opaque"]), "opaque file version")}; readable blob text checked')
     return _report(r, words, path)
 
 
@@ -183,10 +184,13 @@ def cmd_approve(a):
     return 0
 
 
-def _diagnostics(repo):
+def _diagnostics(repo, *, require_repo=False, release=False):
     """Paths and labels may be shown only if all applicable private words are available for masking."""
     try:
-        return cleaner(read_words(repo)), None
+        words = read_words(repo, require_repo=require_repo)
+        if release and not (words and words.words):
+            raise ListError('the release requires a private-word policy with blocking patterns')
+        return cleaner(words), None
     except ListError as e:
         return None, f'word list: {e}'
     except OSError:
@@ -199,7 +203,7 @@ def _say(repo, message, fallback):
 
 
 def cmd_install(a):
-    done, words = install(a.C, update=a.update)
+    done, words = install(a.C, update=a.update, pin=a.pin)
     _say(a.C, words, 'Hook installation checked' if done else 'Hook installation stopped')
     return 0 if done else 1
 
@@ -244,37 +248,50 @@ def _hooks_words(kinds, command, chained=()):
                                                                   else ')')
 
 
-def _healthy_status(s, problem, rules):
+def _healthy_status(s, problem, rules, release, strict):
     """The strict health contract: required hooks, readable selected policy, and unchanged approved endpoints."""
-    if problem or s['path'] is None:
+    if problem or s['path'] is None or not s['verified'] or any(h['chain_missing'] for h in s['hooks'].values()):
         return False
-    required = ['pre-push'] + (['pre-commit', 'commit-msg'] if s['commits'] else [])
+    if release is not None and rules.get(release) != 'release':
+        return False
+    required = HOOKS if strict and s['commits'] else ('pre-push',)
     if any(s['hooks'][name]['hook'] != 'in place' for name in required):
         return False
-    return 'endpoint changed' not in rules and 'endpoint unavailable' not in rules
+    return not {'endpoint changed', 'endpoint unavailable'}.intersection(rules.values())
 
 
 def cmd_status(a):
     first_clean, first_problem = None, None
     healthy = True
     for index, repo in enumerate(a.repos or ['.']):
-        clean, problem = _diagnostics(repo)
+        s = state(repo)
+        states = destination_states(repo) if s['path'] is not None else {}
+        clean, problem = _diagnostics(repo, require_repo=s['path'] is not None,
+                                      release=a.release is not None or 'release' in states.values())
         if index == 0:
             first_clean, first_problem = clean, problem
         place = clean(_home(os.path.abspath(repo))) if clean else 'repository'
-        s = state(repo)
         if s['path'] is None:
             print(f'{place}: not a git repository')
             healthy = False
             continue
         chained = [n for n, h in s['hooks'].items() if h['chained']]
-        rules = describe_destinations(repo)
-        healthy = _healthy_status(s, problem, rules) and healthy
+        if 'release' in states.values():
+            approved_files(repo)
+        rules = ', '.join(f'{name} ({mode})' for name, mode in states.items())
+        healthy = _healthy_status(s, problem, states, a.release, a.strict) and healthy
         deferred = bool(rules) or s['transfer']
         hooks = _hooks_words({n: h['hook'] for n, h in s['hooks'].items()}, 'telonion install',
                              [n for n in chained if n != 'pre-push' or not deferred])
         if deferred and 'pre-push' in chained:
             hooks += '; the chained pre-push hook waits for inspection'
+        missing = [n for n, h in s['hooks'].items() if h['chain_missing']]
+        if missing:
+            hooks += f'; required chained hooks unavailable: {listed(missing)}'
+        if s['release']:
+            hooks += f'; pinned installation {s["release"][:12]}' if s['verified'] else '; pinned installation unavailable'
+        if a.release is not None and states.get(a.release) != 'release':
+            hooks += '; the requested release endpoint is not approved'
         if not s['commits']:
             hooks += '; the commit check is off here (telonion.checkCommits)'
         remotes = ', '.join(clean(label(n)) if clean else '[remote]' for n in s['remotes'])
@@ -288,7 +305,7 @@ def cmd_status(a):
             print(problem)
     print(first_problem or first_clean(_words_line(words_path(a.repos[0] if a.repos else '.'))))
     print(_template_line(first_clean))
-    return int(a.strict and not healthy)
+    return int((a.strict or a.release is not None) and not healthy)
 
 
 def _template_line(clean):
@@ -414,7 +431,8 @@ def main(argv):
     p.add_argument('--version', action='version', version=f'{NAME} {VERSION}')
     sub = p.add_subparsers(dest='command', metavar='command')
     c = sub.add_parser('check', help='inspect a prepared directory, a live push, staged changes, or an offline estimate',
-                       epilog='Credential assignments include --name=value shell options. Whole variable references '
+                        epilog='Git and directory checks inspect readable text within opaque files. '
+                               'Credential assignments include --name=value shell options. Whole variable references '
                               'and file paths under token, key, and secret names are distinct from literals. With '
                               'telonion.holdCredits true, commit and tag messages are read for credit lines too.')
     c.add_argument('-C', default='.', metavar='DIR', help='the repository supplying policy and approvals (default: here)')
@@ -460,8 +478,8 @@ def main(argv):
     d.add_argument('--publish', metavar='TARGET', help='cloudflare-pages/ACCOUNT/PROJECT/production/BRANCH '
                                                        '(or preview/BRANCH); independent of Git remotes')
     mode = d.add_mutually_exclusive_group()
-    mode.add_argument('--release', action='store_true', help='require approval for each name-only file version; '
-                                                            'hold new or updated submodule pointers')
+    mode.add_argument('--release', action='store_true', help='require private-word patterns and approval for each '
+                                                            'opaque file version; hold new or updated submodule pointers')
     mode.add_argument('--remove', action='store_true', help='withdraw this approval; unknown destinations remain held')
     d.set_defaults(run=cmd_destination)
     f = sub.add_parser('approve', help='approve one committed Git file or the exact bytes of a binary publish file')
@@ -475,6 +493,8 @@ def main(argv):
     f.set_defaults(run=cmd_approve)
     i = sub.add_parser('install', help="install pre-push, pre-commit, and commit-msg, keeping the repository's own hooks")
     i.add_argument('-C', default='.', metavar='DIR', help='the repository (default: here)')
+    i.add_argument('--pin', action='store_true', help='select a verified copy of this command outside the working tree; '
+                                                      'installs without --pin retain the selected version')
     i.add_argument('--update', action='store_true', help='the pre-push hook in place, and the commit hooks brought up '
                                                          'to date only where the repository has them: no commit check '
                                                          'is added (for moving repositories over to a new version)')
@@ -485,6 +505,9 @@ def main(argv):
     s = sub.add_parser('status', help='hook health, remote names, destination approvals, and word-list counts')
     s.add_argument('--strict', action='store_true', help='exit 1 for missing required hooks, unreadable selected policy, '
                                                          'a non-repository, or a changed or unavailable approved endpoint')
+    s.add_argument('--release', metavar='REMOTE', help='check push readiness for this release endpoint, requiring '
+                                                       'private-word patterns, the push hook, and enrolled chains; '
+                                                       'exit 1 if unready')
     s.add_argument('repos', nargs='*', metavar='DIR')
     s.set_defaults(run=cmd_status)
     t = sub.add_parser('template', help="the hooks in git's template, for every repository made or cloned from now on")

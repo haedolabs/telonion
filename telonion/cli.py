@@ -2,12 +2,15 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 
 from . import GUI_PORT, NAME, VERSION, count as _count, credits, listed, short_path as _home
-from .destinations import approve_file, approved_files, destination_states, label, set_destination, set_publish_destination
+from .destinations import (approve_file, approved_files, destination_labels, destination_states, label,
+                           set_destination, set_publish_destination)
 from .directory import approve_directory_file, incomplete, inspect_directory
-from .hook import HOOKS, commit_hook, inspect_push, install, prepush, state, template_off, template_on, template_state, uninstall
+from .hook import (HOOKS, LAUNCHER, TRANSFER_HOLD, commit_hook, inspect_push, install, prepush, state, template_off,
+                   template_on, template_state, uninstall)
 from .preview import live_preview
 from .scan import (GitError, ListError, Words, cleaner, fetched, own_words_path, read_commit, read_push,
                    read_words, setting, words_path)
@@ -24,7 +27,8 @@ A relative Git setting starts at the worktree root or bare Git directory. A rela
 reader's working directory (Git's hook directory for a live preview or push).
 In a repository list, `publish-exact: "text"` permits one complete original line or relative path for directory
 private-word checks. Capitalization and whitespace must match. Credential checks and Git checks still apply.
-No hit is printed in full: each names its place, with the word or credential masked.
+Findings mask private names in locations and private words and credentials in excerpts.
+A field containing a private-key boundary is withheld in full.
 Telonion was Push Gate: `pushgate` still runs it, and Push Gate's settings, variables, and files are read where the
 new ones are not set (telonion install moves a repository's over)."""
 TEMPLATE = """# Telonion's private word list. It lives outside every repository, and its lines are never printed.
@@ -42,7 +46,7 @@ OWN_TEMPLATE = """# This repository's own word list for Telonion. It sits among 
 
 def _report(r, words, path):
     if words is None:
-        print(f'  private words: not read (no word list at {_home(path)}; telonion words --init makes one)')
+        print(f'  private words: not read (no word list at {_home(path, cleaner(None))}; telonion words --init makes one)')
     else:
         print(f'  private words: {len(r["private"]) or "none"}')
         for where, text in r['private']:
@@ -131,20 +135,21 @@ def cmd_check(a):
         return _report(r, words, path)
     tip = a.refs[0] if a.refs else 'HEAD'
     remote = a.remote or 'origin'
+    clean = cleaner(words)
+    shown_tip, shown_remote = clean(tip), clean(label(remote))
     try:
         if a.all:
-            stop, against = [], f'every commit {tip} reaches'
+            stop, against = [], f'every commit {shown_tip} reaches'
         else:
             stop = fetched(repo, remote)
-            against = (f'what this checkout last fetched from {label(remote)}' if stop
-                       else f'every commit {tip} reaches (nothing was fetched from {label(remote)})')
+            against = (f'what this checkout last fetched from {shown_remote}' if stop
+                       else f'every commit {shown_tip} reaches (nothing was fetched from {shown_remote})')
         r = read_push(repo, [tip], stop, words, setting(repo, 'allowCode', both=True),
                       credit_check=credits.in_message if credits.on(repo) else None)
     except GitError as e:
         print(f'nothing read: {e}')
         return 2
-    clean = cleaner(words)
-    print(clean(f'{NAME}: offline estimate for {tip}, against {against}: {_count(r["commits"], "commit")}, '
+    print(clean(f'{NAME}: offline estimate for {shown_tip}, against {against}: {_count(r["commits"], "commit")}, '
                 f'{_count(r["lines"], "added line")}, and {_count(r["files"], "new file name")}'))
     if r['opaque']:
         print(f'  {_count(len(r["opaque"]), "opaque file version")}; readable blob text checked')
@@ -173,8 +178,11 @@ def cmd_approve(a):
         if a.directory is None or a.destination is None or a.remote is not None or a.at is not None:
             print('directory approval needs --directory DIR, --destination TARGET, and one relative file path')
             return 2
-        approve_directory_file(a.C, a.directory, a.destination, a.path, a.remove)
-        print('File approval withdrawn.' if a.remove else 'These file bytes are approved for the publish destination.')
+        changed = approve_directory_file(a.C, a.directory, a.destination, a.path, a.remove)
+        if a.remove:
+            print('File approval withdrawn.' if changed else 'These file bytes had no approval for the publish destination.')
+        else:
+            print('These file bytes are approved for the publish destination.')
         return 0
     if a.remote is None:
         print('supply a release remote or use --directory and --destination')
@@ -197,8 +205,10 @@ def _diagnostics(repo, *, require_repo=False, release=False):
         return None, 'word list: a word list could not be read'
 
 
-def _say(repo, message, fallback):
+def _say(repo, message, fallback, *, path=None):
     clean, problem = _diagnostics(repo)
+    if clean and path is not None:
+        message = message.format(path=_home(path, clean))
     print(clean(message) if clean else f'{fallback}; {problem}')
 
 
@@ -252,7 +262,7 @@ def _healthy_status(s, problem, rules, release, strict):
     """The strict health contract: required hooks, readable selected policy, and unchanged approved endpoints."""
     if problem or s['path'] is None or not s['verified'] or any(h['chain_missing'] for h in s['hooks'].values()):
         return False
-    if release is not None and rules.get(release) != 'release':
+    if release is not None and (rules.get(release) != 'release' or s['transfer']):
         return False
     required = HOOKS if strict and s['commits'] else ('pre-push',)
     if any(s['hooks'][name]['hook'] != 'in place' for name in required):
@@ -270,7 +280,9 @@ def cmd_status(a):
                                       release=a.release is not None or 'release' in states.values())
         if index == 0:
             first_clean, first_problem = clean, problem
-        place = clean(_home(os.path.abspath(repo))) if clean else 'repository'
+        place = clean(repo) if clean else 'repository'
+        if clean and place == repo:
+            place = _home(os.path.abspath(repo), clean)
         if s['path'] is None:
             print(f'{place}: not a git repository')
             healthy = False
@@ -278,12 +290,13 @@ def cmd_status(a):
         chained = [n for n, h in s['hooks'].items() if h['chained']]
         if 'release' in states.values():
             approved_files(repo)
-        rules = ', '.join(f'{name} ({mode})' for name, mode in states.items())
         healthy = _healthy_status(s, problem, states, a.release, a.strict) and healthy
-        deferred = bool(rules) or s['transfer']
+        deferred = bool(states) or s['transfer']
         hooks = _hooks_words({n: h['hook'] for n, h in s['hooks'].items()}, 'telonion install',
                              [n for n in chained if n != 'pre-push' or not deferred])
-        if deferred and 'pre-push' in chained:
+        if states and s['transfer']:
+            hooks += f'; {TRANSFER_HOLD}'
+        elif deferred and 'pre-push' in chained:
             hooks += '; the chained pre-push hook waits for inspection'
         missing = [n for n, h in s['hooks'].items() if h['chain_missing']]
         if missing:
@@ -296,21 +309,22 @@ def cmd_status(a):
             hooks += '; the commit check is off here (telonion.checkCommits)'
         remotes = ', '.join(clean(label(n)) if clean else '[remote]' for n in s['remotes'])
         remotes = f'remotes: {remotes}' if remotes else 'no remote'
-        sent = f'; core.hooksPath: {clean(_home(s["hooks_path"])) if clean else "[path]"}' if s['hooks_path'] else ''
-        own = _own_words(repo) if clean else None
+        sent = f'; core.hooksPath: {_home(s["hooks_path"], clean) if clean else "[path]"}' if s['hooks_path'] else ''
+        own = _own_words(repo, clean) if clean else None
+        rules = destination_labels(states, clean) if clean else '[configured]'
         old = (f"; under Push Gate's names: {listed(s['old'])} (telonion install moves them)" if s['old'] else '')
         print(f'{place}: {hooks}; {remotes}{sent}' + (f'; its own word list: {clean(own)}' if own else '') + old
-              + (f'; destinations: {clean(rules) if clean else "[configured]"}' if rules else ''))
+              + (f'; destinations: {rules}' if states else ''))
         if index and problem:
             print(problem)
-    print(first_problem or first_clean(_words_line(words_path(a.repos[0] if a.repos else '.'))))
+    print(first_problem or first_clean(_words_line(words_path(a.repos[0] if a.repos else '.'), first_clean)))
     print(_template_line(first_clean))
     return int((a.strict or a.release is not None) and not healthy)
 
 
 def _template_line(clean):
     t = template_state()
-    kinds, where = t['hooks'], clean(_home(t['dir'] or '')) if clean else 'configured folder'
+    kinds, where = t['hooks'], _home(t['dir'] or '', clean) if clean else 'configured folder'
     other = [n for n in HOOKS if kinds[n] == "another tool's"]
     if other:
         return (f"new repositories: git's template ({where}) has another tool's {listed(other)} "
@@ -338,7 +352,7 @@ def _counts(words):
     return text
 
 
-def _own_words(repo):
+def _own_words(repo, clean):
     """A repository's own list, counted ('2 patterns and 1 allow line'), or None when it has none."""
     path = own_words_path(repo)
     try:
@@ -347,10 +361,10 @@ def _own_words(repo):
         return str(e)
     except OSError:
         return "the repository's word list could not be read"
-    return f'{_home(path)}: {_counts(words)}' if words else None
+    return f'{_home(path, clean)}: {_counts(words)}' if words else None
 
 
-def _words_line(path):
+def _words_line(path, clean):
     try:
         words = Words.read(path, 'main word list')
     except ListError as e:
@@ -358,8 +372,8 @@ def _words_line(path):
     except OSError:
         return 'word list: the main word list could not be read'
     if words is None:
-        return f'word list: none at {_home(path)} (telonion words --init makes one)'
-    return f'word list: {_home(path)}: {_counts(words)} (its lines are never printed)'
+        return f'word list: none at {_home(path, clean)} (telonion words --init makes one)'
+    return f'word list: {_home(path, clean)}: {_counts(words)} (its lines are never printed)'
 
 
 def cmd_words(a):
@@ -369,21 +383,21 @@ def cmd_words(a):
             print('not a git repository')
             return 2
         if os.path.exists(path):
-            _say(a.C, f'a word list is already at {_home(path)}: left as it is', 'A word list already exists')
+            _say(a.C, 'a word list is already at {path}: left as it is', 'A word list already exists', path=path)
             return 1
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(OWN_TEMPLATE if a.here else TEMPLATE)
-        _say(a.C, f'word list made at {_home(path)}, readable by you alone: add one word or pattern a line',
-             'Word list created')
+        _say(a.C, 'word list made at {path}, readable by you alone: add one word or pattern a line',
+             'Word list created', path=path)
         return 0
     clean, problem = _diagnostics(a.C)
     if problem:
         print(problem)
         return 0
-    print(clean(_words_line(words_path(a.C))))
-    own = _own_words(a.C)
+    print(clean(_words_line(words_path(a.C), clean)))
+    own = _own_words(a.C, clean)
     if own:
         print(clean(f"this repository's own: {own}"))
     return 0
@@ -426,19 +440,81 @@ class _Parser(argparse.ArgumentParser):
         raise _UsageError(self)
 
 
-def main(argv):
+# Git's rev-parse --local-env-vars, plus repository-specific namespace, attribute, submodule, and quarantine settings.
+_REPOSITORY_ENV = frozenset((
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_ATTR_SOURCE', 'GIT_COMMON_DIR', 'GIT_CONFIG', 'GIT_CONFIG_COUNT',
+    'GIT_CONFIG_PARAMETERS', 'GIT_DIR', 'GIT_GRAFT_FILE', 'GIT_IMPLICIT_WORK_TREE', 'GIT_INDEX_FILE',
+    'GIT_INTERNAL_SUPER_PREFIX', 'GIT_NAMESPACE', 'GIT_NO_REPLACE_OBJECTS', 'GIT_OBJECT_DIRECTORY', 'GIT_PREFIX',
+    'GIT_QUARANTINE_PATH', 'GIT_REPLACE_REF_BASE', 'GIT_SHALLOW_FILE', 'GIT_SUPER_PREFIX', 'GIT_WORK_TREE',
+))
+
+
+def _repository_argument(parser):
+    parser.add_argument('-C', metavar='DIR', help='select this repository even if the caller supplied another Git directory or index')
+
+
+def _command_environment(args, env=None):
+    selected = getattr(args, 'C', None) is not None or bool(getattr(args, 'repos', None))
+    offline = (args.command == 'check' and not args.live and not args.staged and args.directory is None
+               and args.destination is None and not args.json)
+    if not selected and not offline:
+        return None
+    if env is None:
+        env = os.environ.copy()
+    if selected:
+        for key in tuple(env):
+            if key in _REPOSITORY_ENV or key.startswith(('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')):
+                del env[key]
+    if offline:
+        env.update(GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='')
+    return env
+
+
+def _embedded_command(argv, env):
+    python = [sys.executable, '-I'] if sys.flags.isolated else [sys.executable]
+    if sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__:
+        return subprocess.run([*python, LAUNCHER, *argv], env=env).returncode
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def forward(pipe, stream):
+        with pipe:
+            for line in pipe:
+                stream.write(line)
+                stream.flush()
+
+    # A GUI can report readiness before it exits. Drain both pipes without requiring a file descriptor from the caller.
+    stderr = subprocess.STDOUT if sys.stderr is sys.stdout else subprocess.PIPE
+    command = [*python, '-X', 'utf8', '-u', LAUNCHER, *argv]
+    with subprocess.Popen(command, env=dict(env, PYTHONIOENCODING='utf-8'), stdout=subprocess.PIPE, stderr=stderr,
+                          encoding='utf-8') as child, ThreadPoolExecutor(max_workers=2) as pipes:
+        jobs = [pipes.submit(forward, child.stdout, sys.stdout)]
+        if child.stderr is not None:
+            jobs.append(pipes.submit(forward, child.stderr, sys.stderr))
+        try:
+            for job in as_completed(jobs):
+                job.result()
+            return child.wait()
+        except BaseException:
+            child.kill()
+            raise
+
+
+def main(argv, *, standalone=False):
     p = _Parser(prog='telonion', description=ABOUT, epilog=WORDS_HELP)
     p.add_argument('--version', action='version', version=f'{NAME} {VERSION}')
     sub = p.add_subparsers(dest='command', metavar='command')
     c = sub.add_parser('check', help='inspect a prepared directory, a live push, staged changes, or an offline estimate',
-                        epilog='Git and directory checks inspect readable text within opaque files. '
+                        epilog='Offline estimates do not fetch missing Git objects. '
+                               'Git and directory checks inspect readable text within opaque files. '
                                'Credential assignments include --name=value shell options. Whole variable references '
                               'and file paths under token, key, and secret names are distinct from literals. With '
                               'telonion.holdCredits true, commit and tag messages are read for credit lines too.')
-    c.add_argument('-C', default='.', metavar='DIR', help='the repository supplying policy and approvals (default: here)')
+    _repository_argument(c)
     c.add_argument('--remote', help='the remote to preview (Git’s default on a live check without refspecs; else origin)')
     how = c.add_mutually_exclusive_group()
-    how.add_argument('--live', action='store_true', help='inspect the refs Git negotiates in a dry run; no upload hooks')
+    how.add_argument('--live', action='store_true', help='inspect the negotiated refs in a dry run without upload hooks; '
+                                                        'read the full history if Git cannot verify the receiver listing')
     how.add_argument('--all', action='store_true', help='read every commit the tip reaches, as before a first push')
     how.add_argument('--staged', action='store_true', help='read what is staged for the next commit, and who it is by, '
                                                            'as the pre-commit hook does')
@@ -459,7 +535,7 @@ def main(argv):
                        description='View the selected repository’s blocked and permitted rules. '
                                    'Reload to read the current policy. On macOS, Reveal terms opens an '
                                    'authenticated native window for private-word patterns and allow: exceptions.')
-    g.add_argument('-C', default='.', metavar='DIR', help='the repository whose policy to view (default: here)')
+    _repository_argument(g)
     g.add_argument('--port', type=int, default=GUI_PORT,
                    help='loopback port (default: %(default)s; use 0 to choose a free port)')
     g.add_argument('--no-open', action='store_true', help='print the local address without opening a browser')
@@ -469,11 +545,11 @@ def main(argv):
                                    'Choose Start in the hub to launch the registered window.')
     e.add_argument('action', choices=('install', 'remove', 'start', 'stop'),
                    help='register or unregister the extension, or start or stop the selected GUI')
-    e.add_argument('-C', default='.', metavar='DIR', help='the repository for the extension (default: here)')
+    _repository_argument(e)
     e.add_argument('--port', type=int, default=GUI_PORT, help='fixed loopback port (default: %(default)s)')
     e.set_defaults(run=cmd_extension)
     d = sub.add_parser('destination', help='approve a Git push endpoint or a direct publish destination')
-    d.add_argument('-C', default='.', metavar='DIR', help='the repository')
+    _repository_argument(d)
     d.add_argument('remote', metavar='REMOTE', nargs='?')
     d.add_argument('--publish', metavar='TARGET', help='cloudflare-pages/ACCOUNT/PROJECT/production/BRANCH '
                                                        '(or preview/BRANCH); independent of Git remotes')
@@ -483,41 +559,42 @@ def main(argv):
     mode.add_argument('--remove', action='store_true', help='withdraw this approval; unknown destinations remain held')
     d.set_defaults(run=cmd_destination)
     f = sub.add_parser('approve', help='approve one committed Git file or the exact bytes of a binary publish file')
-    f.add_argument('-C', default='.', metavar='DIR', help='the repository')
+    _repository_argument(f)
     f.add_argument('--at', metavar='REV', help='commit containing the reviewed Git version (default: HEAD)')
     f.add_argument('--directory', metavar='DIR', help='prepared directory containing the reviewed file')
-    f.add_argument('--destination', metavar='TARGET', help='with --directory: the enrolled publish target')
+    f.add_argument('--destination', metavar='TARGET', help='with --directory: the publish target; enrollment is required '
+                                                           'only when granting approval')
     f.add_argument('--remove', action='store_true', help='withdraw approval for this version at this destination')
     f.add_argument('remote', metavar='REMOTE', nargs='?')
     f.add_argument('path', metavar='PATH', help='file path relative to the repository or prepared directory root')
     f.set_defaults(run=cmd_approve)
     i = sub.add_parser('install', help="install pre-push, pre-commit, and commit-msg, keeping the repository's own hooks")
-    i.add_argument('-C', default='.', metavar='DIR', help='the repository (default: here)')
+    _repository_argument(i)
     i.add_argument('--pin', action='store_true', help='select a verified copy of this command outside the working tree; '
                                                       'installs without --pin retain the selected version')
     i.add_argument('--update', action='store_true', help='the pre-push hook in place, and the commit hooks brought up '
                                                          'to date only where the repository has them: no commit check '
                                                          'is added (for moving repositories over to a new version)')
     i.set_defaults(run=cmd_install)
-    u = sub.add_parser('uninstall', help="Telonion's hooks taken out of a repository, and its own put back")
-    u.add_argument('-C', default='.', metavar='DIR', help='the repository (default: here)')
+    u = sub.add_parser('uninstall', help="restore the repository's own hooks; leave a configured core.hooksPath in place")
+    _repository_argument(u)
     u.set_defaults(run=cmd_uninstall)
     s = sub.add_parser('status', help='hook health, remote names, destination approvals, and word-list counts')
     s.add_argument('--strict', action='store_true', help='exit 1 for missing required hooks, unreadable selected policy, '
                                                          'a non-repository, or a changed or unavailable approved endpoint')
     s.add_argument('--release', metavar='REMOTE', help='check push readiness for this release endpoint, requiring '
                                                        'private-word patterns, the push hook, and enrolled chains; '
-                                                       'exit 1 if unready')
-    s.add_argument('repos', nargs='*', metavar='DIR')
+                                                       'a separate upload hook holds the release; exit 1 if unready')
+    s.add_argument('repos', nargs='*', metavar='DIR', help='use each named repository instead of the inherited checkout')
     s.set_defaults(run=cmd_status)
-    t = sub.add_parser('template', help="the hooks in git's template, for every repository made or cloned from now on")
+    t = sub.add_parser('template', help="prepare the hooks for new repositories, preserving other tools' template hooks")
     t.add_argument('--off', action='store_true', help="take them out of git's template again")
     t.add_argument('--update', action='store_true', help='the pre-push hook in place, and the commit hooks brought up '
                                                          "to date only where the template has them")
     t.set_defaults(run=cmd_template)
     w = sub.add_parser('words', help="where the word lists are (the main one and the repository's own), and how many "
                                      "lines each holds, with the files it includes", epilog=WORDS_HELP)
-    w.add_argument('-C', default='.', metavar='DIR', help='the repository (default: here)')
+    _repository_argument(w)
     w.add_argument('--init', action='store_true', help='make the word list, readable by you alone')
     w.add_argument('--here', action='store_true', help="with --init: make the repository's own list instead")
     w.set_defaults(run=cmd_words)
@@ -544,6 +621,12 @@ def main(argv):
         p.print_help()
         return 2
     try:
+        # The launcher owns its environment. An embedded caller runs a child only when Git needs different settings.
+        env = _command_environment(a, os.environ if standalone else None)
+        if not standalone and env is not None and env != os.environ:
+            return _embedded_command(argv, env)
+        if hasattr(a, 'C') and a.C is None:
+            a.C = '.'
         return a.run(a)
     except (GitError, ListError) as e:
         print(f'{NAME}: {e}', file=sys.stderr)

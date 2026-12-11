@@ -7,7 +7,7 @@ assistant's name needs no list; a repository with people as co-authors leaves th
 """
 import re
 
-from .scan import commit_records, commits, setting, tag_records
+from .scan import cleaner, commit_records, commits, read_words, setting, tag_records
 
 CREDIT = re.compile(r'^[^\w\n]*(?:co-authored-by\s*:|assisted[-\s]by\s*:|generated[-\s]+(?:with|by)\b)', re.I)
 
@@ -29,6 +29,7 @@ def in_message(text, where='commit message'):
 
 def in_push(repo, tips, stop=()):
     """Read just the messages of the outgoing commits and the tag objects among the supplied tips."""
+    clean = cleaner(read_words(repo))
     tips = list(tips)
     found = []
     def embedded(where, text):
@@ -37,5 +38,5 @@ def in_push(repo, tips, stop=()):
     for _, short, _, _, body in commit_records(repo, commits(repo, tips, stop), embedded):
         found.extend(in_message(body, f'commit {short} message'))
     for _, name, _, body in tag_records(repo, tips):
-        found.extend(in_message(body, f'tag {name} message'))
+        found.extend(in_message(body, f'tag {clean(name)} message'))
     return found

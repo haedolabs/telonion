@@ -1,4 +1,5 @@
 """A read-only view of the selected repository’s configured rules and approvals."""
+from contextlib import ExitStack
 import errno
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,11 +12,10 @@ import threading
 import webbrowser
 
 from . import short_path
-from .destinations import publish_repository
 from .extension import STOP_HEADER, origin, window_path
-from .policy import read_policy
+from .policy import PolicyRepository, read_policy
 from .reveal import NativeViewer
-from .scan import GitError, repository_root
+from .scan import GitError
 
 
 UI = Path(__file__).parent / 'ui'
@@ -38,21 +38,24 @@ class Window(ThreadingHTTPServer):
     daemon_threads = False  # let the local stop request finish before the process exits
 
     def __init__(self, repo, port):
-        _, env = publish_repository(repo)
-        self.repo = repository_root(repo, env)
-        self.page_path = window_path(self.repo)
-        self.viewer = NativeViewer(self.repo) if sys.platform == 'darwin' else None
-        self.form_token = secrets.token_hex(32)
-        self.template = Template((UI / 'page.html').read_text(encoding='utf-8'))
-        super().__init__(('127.0.0.1', port), Handler)
-        self.host = f'127.0.0.1:{self.server_port}'
-        self.url = origin(self.server_port) + '/'
+        self._folders = ExitStack()
+        with self._folders as folders:
+            self.policy_repo, _ = PolicyRepository.locate(repo, folders)
+            self.repo = self.policy_repo.root
+            self.page_path = window_path(self.repo)
+            self.viewer = NativeViewer(self.policy_repo) if sys.platform == 'darwin' else None
+            self.form_token = secrets.token_hex(32)
+            self.template = Template((UI / 'page.html').read_text(encoding='utf-8'))
+            super().__init__(('127.0.0.1', port), Handler)
+            self.host = f'127.0.0.1:{self.server_port}'
+            self.url = origin(self.server_port) + '/'
+            self._folders = folders.pop_all()
 
     def page(self):
         reveal = ''
         try:
-            words, clean, blocked, permitted = read_policy(self.repo)
-            repo = clean(short_path(self.repo))
+            words, clean, blocked, permitted = read_policy(self.policy_repo)
+            repo = short_path(self.repo, clean)
             sections = _section('Blocked', blocked, clean) + _section('Permitted', permitted, clean)
             if self.viewer and words and (words.words or words.allows):
                 reveal = (f'<form method="post" action="{self.page_path}/reveal">'
@@ -73,9 +76,12 @@ class Window(ThreadingHTTPServer):
         pass
 
     def server_close(self):
-        super().server_close()
-        if self.viewer:
-            self.viewer.close()
+        try:
+            super().server_close()
+            if self.viewer:
+                self.viewer.close()
+        finally:
+            self._folders.close()
 
 
 class Handler(BaseHTTPRequestHandler):

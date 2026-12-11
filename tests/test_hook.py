@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from _helpers import TOKEN, Box
 from telonion import hook
@@ -431,6 +432,70 @@ class Install(Box):
         self.assertEqual((self.read(path), self.read(chained)), ('#!/bin/sh\nexit 2\n', own))
         self.assertFalse(hook.uninstall(r)[0], "another tool's hook was taken out")
 
+    def test_required_hook_restoration_can_resume_after_a_config_write_fails(self):
+        for retry in ('uninstall', 'install'):
+            with self.subTest(retry=retry):
+                repo = self.repo(retry)
+                path = hook.hook_path(repo)
+                original = '#!/bin/sh\nexit 0\n'
+                self.write(path, original)
+                original_stat = os.lstat(path)
+                self.assertTrue(hook.install(repo)[0])
+                lock = os.path.join(repo, '.git', 'config.lock')
+                with open(lock, 'x'):
+                    with self.assertRaises(hook.GitError):
+                        hook.uninstall(repo)
+                os.unlink(lock)
+                self.assertEqual(hook.required_hooks(repo), {'pre-push'})
+                if retry == 'install':
+                    done, words = hook.install(repo)
+                    self.assertTrue(done, words)
+                    self.assertEqual(hook.state(repo)['hook'], 'in place')
+                    self.assertTrue(os.path.samestat(original_stat, os.lstat(path + '.chained')))
+                    self.assertEqual(hook.required_hooks(repo), {'pre-push'})
+                done, words = hook.uninstall(repo)
+                self.assertTrue(done, words)
+                self.assertTrue(os.path.samestat(original_stat, os.lstat(path)))
+                self.assertEqual(self.read(path), original)
+                self.assertTrue(os.access(path, os.X_OK))
+                self.assertEqual(hook.required_hooks(repo), set())
+                remaining = [entry for entry in os.listdir(os.path.dirname(path)) if not entry.endswith('.sample')]
+                self.assertEqual(remaining, ['pre-push'])
+
+    def test_an_unrelated_active_hook_cannot_account_for_a_missing_required_chain(self):
+        repo = self.repo()
+        path = hook.hook_path(repo)
+        self.write(path, '#!/bin/sh\nexit 0\n')
+        self.assertTrue(hook.install(repo)[0])
+        os.unlink(path + '.chained')
+        self.write(path, '#!/bin/sh\nexit 1\n')
+        for operation in (hook.uninstall, hook.install):
+            done, words = operation(repo)
+            self.assertFalse(done, words)
+            self.assertIn('required', words)
+            self.assertEqual(hook.required_hooks(repo), {'pre-push'})
+            self.assertEqual(self.read(path), '#!/bin/sh\nexit 1\n')
+
+    def test_restoring_a_linked_hook_resumes_after_a_filesystem_error(self):
+        for operation in ('replace', 'unlink'):
+            with self.subTest(operation=operation):
+                repo = self.repo(operation)
+                path = hook.hook_path(repo)
+                program = os.path.join(repo, 'project-check')
+                self.write(program, '#!/bin/sh\nexit 0\n')
+                target = os.path.relpath(program, os.path.dirname(path))
+                os.symlink(target, path)
+                self.assertTrue(hook.install(repo, update=True)[0])
+                with patch.object(hook.os, operation, side_effect=OSError('write interrupted')):
+                    with self.assertRaises(OSError):
+                        hook.uninstall(repo)
+                done, words = hook.uninstall(repo)
+                self.assertTrue(done, words)
+                self.assertEqual(os.readlink(path), target)
+                self.assertEqual(hook.required_hooks(repo), set())
+                remaining = [entry for entry in os.listdir(os.path.dirname(path)) if not entry.endswith('.sample')]
+                self.assertEqual(remaining, ['pre-push'])
+
     def test_gits_template_gives_the_hook_to_new_repositories(self):
         self.assertEqual(hook.template_state()['hook'], 'none')
         done, words = hook.template_on()
@@ -449,6 +514,33 @@ class Install(Box):
         later = os.path.join(self.box, 'later')
         subprocess.run(['git', 'init', '-q', later], check=True)
         self.assertEqual(hook.state(later)['hook'], 'none')
+
+    def test_a_foreign_hook_in_an_unselected_template_is_preserved(self):
+        folder = os.path.join(hook.own_template(), 'hooks')
+        os.makedirs(folder)
+        path = os.path.join(folder, 'commit-msg')
+        original = '#!/bin/sh\nexit 0\n'
+        self.write(path, original)
+        for update in (True, False):
+            with self.subTest(update=update):
+                done, words = hook.template_on(update=update)
+                self.assertFalse(done, words)
+                self.assertIn("another tool's", words)
+                self.assertIsNone(hook.template_state()['dir'])
+                self.assertEqual(os.listdir(folder), ['commit-msg'])
+                self.assertEqual(self.read(path), original)
+                self.assertTrue(os.access(path, os.X_OK))
+
+    def test_an_unselected_template_keeps_a_link_to_an_unavailable_hook(self):
+        folder = os.path.join(hook.own_template(), 'hooks')
+        os.makedirs(folder)
+        path = os.path.join(folder, 'pre-push')
+        os.symlink('project-check', path)
+        done, words = hook.template_on()
+        self.assertFalse(done, words)
+        self.assertIsNone(hook.template_state()['dir'])
+        self.assertEqual(os.readlink(path), 'project-check')
+        self.assertEqual(os.listdir(folder), ['pre-push'])
 
     def test_template_off_reports_an_unset_failure(self):
         self.assertTrue(hook.template_on()[0])
@@ -479,6 +571,29 @@ class Install(Box):
         self.assertFalse(done)
         self.assertIn('core.hooksPath', words)
         self.assertFalse(os.path.exists(shared))
+
+    def test_uninstall_in_a_linked_worktree_preserves_shared_hooks_and_the_common_pin(self):
+        repo, owner = self.repo('main-repo'), self.repo('shared-repo')
+        self.commit(repo, {'a.txt': 'start\n'})
+        linked = os.path.join(self.box, 'linked')
+        self.git(repo, 'worktree', 'add', '-q', '-b', 'side', linked)
+        self.git(repo, 'config', 'extensions.worktreeConfig', 'true')
+        self.assertTrue(hook.install(repo, pin=True)[0])
+        release = hook.runtime.configured(repo)
+        path = hook.hook_path(owner)
+        self.write(path, '#!/bin/sh\nexit 0\n')
+        self.assertTrue(hook.install(owner)[0])
+        wrapper, chain = self.read(path), self.read(path + '.chained')
+        for directory in (os.path.dirname(path), os.path.join(self.box, 'unused-hooks')):
+            with self.subTest(directory=directory):
+                self.git(linked, 'config', '--worktree', 'core.hooksPath', directory)
+                done, words = hook.uninstall(linked)
+                self.assertFalse(done, words)
+                self.assertIn('core.hooksPath', words)
+                self.assertEqual(hook.runtime.configured(repo), release)
+                self.assertEqual(hook.state(repo)['hook'], 'in place')
+                self.assertEqual((self.read(path), self.read(path + '.chained')), (wrapper, chain))
+                self.assertEqual(hook.required_hooks(owner), {'pre-push'})
 
     def test_not_a_repository(self):
         self.assertEqual(hook.state(self.box)['hook'], 'not a repository')

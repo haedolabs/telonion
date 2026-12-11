@@ -8,10 +8,11 @@ from pathlib import Path
 
 from . import fingerprint
 from .content import scan_stream
-from .destinations import (PUBLISH_DESTINATION, PUBLISH_FILE, publish_approvals, publish_key, publish_repository,
-                           set_publish_approval)
+from .destinations import (PUBLISH_DESTINATION, PUBLISH_FILE, publish_approvals, publish_hashes, publish_key,
+                           publish_repository, set_publish_approval)
 from .receipts import receipt_folder, save_receipt
-from .scan import OPAQUE_NAME, GitError, cleaner, credential_spans, key_file, read_words, setting, unapproved_code
+from .scan import (OPAQUE_NAME, GitError, cleaner, config_records, credential_spans, env, git, key_file,
+                   read_words, unapproved_code)
 
 
 class DirectoryError(OSError):
@@ -115,7 +116,7 @@ def _exact_entry(parent, name):
 def approve_directory_file(repo, directory, target, path, remove=False):
     key = publish_key(target)
     _, env = publish_repository(repo)
-    if key not in publish_approvals(repo, PUBLISH_DESTINATION, env):
+    if not remove and key not in publish_approvals(repo, PUBLISH_DESTINATION, env):
         raise GitError('approve this publish destination first')
     parts = path.split('/')
     if any(p in ('', '.', '..') for p in parts):
@@ -128,7 +129,7 @@ def approve_directory_file(repo, directory, target, path, remove=False):
         digest, opaque, _ = read_file(parent, name, _exact_entry(parent, name))
     if not opaque:
         raise GitError('this file is read as text; it needs no binary approval')
-    set_publish_approval(repo, PUBLISH_FILE, _file_key(key, path, digest), remove, env)
+    return set_publish_approval(repo, PUBLISH_FILE, _file_key(key, path, digest), remove, env)
 
 
 def _tree_digest(entries):
@@ -142,7 +143,7 @@ def _tree_digest(entries):
     return 'tree-v1:sha256:' + tree.hexdigest()
 
 
-def _inspect_tree(directory, key, enrolled, approvals, words, allow_code, details):
+def _inspect_tree(directory, key, enrolled, approvals, words, allow_code, details, stage_dirs=None):
     entries, reasons, messages = {}, set(), []
     files = binary = approved = 0
     clean = cleaner(words)
@@ -156,6 +157,9 @@ def _inspect_tree(directory, key, enrolled, approvals, words, allow_code, detail
     if not enrolled:
         reasons.add('destination_unapproved')
     with _root(directory) as root:
+        if stage_dirs is not None:
+            root_info = os.fstat(root)
+            stage_dirs.add((root_info.st_dev, root_info.st_ino))
         for parent, name, path, info in _entries(root):
             for reason in _text_reasons(path, words):
                 hold(reason, path)
@@ -175,6 +179,8 @@ def _inspect_tree(directory, key, enrolled, approvals, words, allow_code, detail
                         approved += 1
                     else:
                         hold('binary_unapproved', path)
+            elif stage_dirs is not None:
+                stage_dirs.add((info.st_dev, info.st_ino))
             entries[os.fsencode(path)] = _stamp(info), digest
 
         # A file can change after we close it while we read a later file. Recheck membership and identities too.
@@ -198,6 +204,97 @@ def incomplete(reason, destination_id=None):
                 tree_digest=None, files=0, binary=0, binary_approved=0, reasons=[reason])
 
 
+_POLICY_KEYS = r'^((telonion|pushgate)\.(words|allowcode)|telonion\.(requiredwordlist|publishdestination|publishfile))$'
+_LOCAL_APPROVALS = (PUBLISH_DESTINATION.lower(), PUBLISH_FILE.lower())
+
+
+def _publish_config(base, local_config, git_env, watch):
+    records = config_records(base, '--show-scope', '--show-origin', '--get-regexp', _POLICY_KEYS, git_env=git_env)
+    if len(records) % 3:
+        raise DirectoryError('policy_unavailable')
+    settings, local_origins, sources = {}, {}, set()
+    for scope, origin, record in zip(records[::3], records[1::3], records[2::3]):
+        name, separator, value = record.partition(b'\n')
+        key = name.decode('ascii')
+        path = None
+        if origin.startswith(b'file:'):
+            path = os.path.join(base, os.fsdecode(origin[5:]))
+        # A normal config query follows includes; --local approvals belong only to the common config itself.
+        if key in _LOCAL_APPROVALS:
+            if scope != b'local' or path is None:
+                continue
+            if path not in local_origins:
+                local_origins[path] = os.path.samefile(path, local_config)
+            if not local_origins[path]:
+                continue
+        if path is not None:
+            sources.add(path)
+        settings.setdefault(key, []).append(value if separator else None)
+    for path in sources:
+        watch(path)
+    return settings
+
+
+def _word_paths(base, settings, git_env):
+    values = settings.get('telonion.words') or settings.get('pushgate.words')
+    if not values or env('WORDS', git_env):
+        return []
+    # Let Git apply its path interpolation to the captured values without consulting live settings again.
+    lines = [b'[telonion]']
+    for value in values:
+        if value is None:
+            raise DirectoryError('policy_unavailable')
+        quoted = value.replace(b'\\', b'\\\\').replace(b'"', b'\\"').replace(b'\n', b'\\n')
+        lines.append(b'words = "' + quoted + b'"')
+    paths = git(base, 'config', '--file', '-', '-z', '--type=path', '--get-all', 'telonion.words',
+                stdin=b'\n'.join(lines) + b'\n', env=git_env, binary=True)
+    if not paths.endswith(b'\0'):
+        raise DirectoryError('policy_unavailable')
+    return paths[:-1].decode('utf-8').split('\0')
+
+
+def _publish_policy(repo, common, git_env):
+    files = {}
+
+    def watch(path, opened=None):
+        try:
+            link = os.lstat(path)
+        except FileNotFoundError:
+            link_stamp = target = None
+        else:
+            link_stamp = target = _stamp(link)
+            if stat.S_ISLNK(link.st_mode):
+                try:
+                    target = _stamp(os.stat(path))
+                except FileNotFoundError:
+                    target = None
+        state = link_stamp, target
+        if files.setdefault(path, state) != state or (opened is not None and _stamp(opened) != target):
+            raise DirectoryError('policy_unavailable')
+        return link_stamp is not None
+
+    # Relative config origins are reported from Git's working directory, including for -C below the root.
+    cdup = git(repo, 'rev-parse', '--show-cdup', env=git_env, binary=True).removesuffix(b'\n')
+    base = os.path.realpath(os.path.join(repo, os.fsdecode(cdup)))
+    local_config = os.path.join(common, 'config')
+    watch(local_config)
+    settings = _publish_config(base, local_config, git_env, watch)
+
+    def values(key):
+        return [(value or b'').decode('utf-8') for value in settings.get(key.lower(), ())]
+
+    targets = publish_hashes(values(PUBLISH_DESTINATION))
+    approvals = publish_hashes(values(PUBLISH_FILE))
+    allow_code = values('telonion.allowCode') + values('pushgate.allowCode')
+    words = read_words(base, common=common, git_env=git_env, configured=_word_paths(base, settings, git_env),
+                       required=set(values('telonion.requiredWordList')), watch=watch)
+    if settings != _publish_config(base, local_config, git_env, watch):
+        raise DirectoryError('policy_unavailable')
+    for path in files:
+        watch(path)
+    return targets, approvals, allow_code, words
+
+
 def _receipt_inside_stage(directory, common):
     root = Path(os.path.realpath(directory))
     folder = Path(os.path.realpath(receipt_folder(common)))
@@ -205,7 +302,7 @@ def _receipt_inside_stage(directory, common):
         return True
     try:
         info = root.stat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
     # On some filesystems two different path spellings identify the same directory.
     for parent in (folder, *folder.parents):
@@ -217,9 +314,31 @@ def _receipt_inside_stage(directory, common):
     return False
 
 
+def _stage_directories(directory):
+    """An incomplete inspection may not have visited every directory that would see a receipt write."""
+    try:
+        info = os.stat(directory, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+    if not stat.S_ISDIR(info.st_mode):
+        return set()
+    if not hasattr(os, 'fwalk'):
+        raise DirectoryError('receipt_unavailable')
+
+    def unreadable(error):
+        raise error
+
+    seen = set()
+    for _, _, _, fd in os.fwalk(directory, follow_symlinks=False, onerror=unreadable):
+        info = os.fstat(fd)
+        seen.add((info.st_dev, info.st_ino))
+    return seen
+
+
 def inspect_directory(repo, directory, target, *, save=False, details=False):
     """A path-free public result and optional masked findings for a person. Discard partial reads on error."""
     common = destination_id = None
+    stage_dirs = set() if save else None
     failure = 'repository_unavailable'
     try:
         common, env = publish_repository(repo)
@@ -227,12 +346,9 @@ def inspect_directory(repo, directory, target, *, save=False, details=False):
         key = publish_key(target)
         destination_id = 'sha256:' + key
         failure = 'policy_unavailable'
-        words = read_words(repo, common=common, git_env=env)
-        enrolled = key in publish_approvals(repo, PUBLISH_DESTINATION, env)
-        approvals = publish_approvals(repo, PUBLISH_FILE, env)
-        allow_code = setting(repo, 'allowCode', both=True, git_env=env)
+        targets, approvals, allow_code, words = _publish_policy(repo, common, env)
         failure = 'directory_unreadable'
-        record, messages = _inspect_tree(directory, key, enrolled, approvals, words, allow_code, details)
+        record, messages = _inspect_tree(directory, key, key in targets, approvals, words, allow_code, details, stage_dirs)
     except (GitError, OSError, UnicodeError, RecursionError) as e:
         record = incomplete(str(e) if isinstance(e, DirectoryError) else failure, destination_id)
         messages = []
@@ -241,7 +357,9 @@ def inspect_directory(repo, directory, target, *, save=False, details=False):
             # Writing the receipt inside the stage would change the very tree it identifies.
             if _receipt_inside_stage(directory, common):
                 raise DirectoryError('receipt_unavailable')
-            save_receipt(repo, record, common=common)
-        except (OSError, UnicodeError):
+            if record['decision'] == 'incomplete':
+                stage_dirs = _stage_directories(directory)
+            save_receipt(repo, record, common=common, stage_dirs=stage_dirs)
+        except (OSError, UnicodeError, RecursionError):
             return incomplete('receipt_unavailable', destination_id), []
     return record, messages

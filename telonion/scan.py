@@ -14,7 +14,9 @@ import io
 import json
 import os
 import re
+import secrets
 import subprocess
+from functools import lru_cache
 
 from . import fingerprint, short_path
 from .content import scan_stream
@@ -27,8 +29,8 @@ class GitError(RuntimeError):
     """A git command failed: what it was reading is unknown, so it is never a clean reading."""
 
 
-def git(repo, *args, stdin=None, timeout=None, env=None, binary=False):
-    """Git's output. Its diagnostics can contain URLs, ref names, and private paths; never relay them."""
+def git(repo, *args, stdin=None, timeout=None, env=None, binary=False, with_stderr=False):
+    """Git's output, optionally with stderr for verification. Never relay Git's diagnostics."""
     io = dict(input=stdin) if stdin is not None else dict(stdin=subprocess.DEVNULL)
     try:
         r = subprocess.run(['git', '--no-replace-objects', '-C', repo, '-c', 'core.quotePath=false', *args], capture_output=True,
@@ -40,21 +42,25 @@ def git(repo, *args, stdin=None, timeout=None, env=None, binary=False):
         raise GitError('git could not be started') from None
     if r.returncode:
         raise GitError(f'git {args[0]} failed (exit {r.returncode})')
-    return r.stdout
+    return (r.stdout, r.stderr) if with_stderr else r.stdout
 
 
-def config(repo, key, *kind, git_env=None):
-    """A git setting as the repository sees it (its own, then the global one): every value, [] when it is unset.
-    For a folder that does not exist, the global setting alone."""
+def config_records(repo, *args, git_env=None):
+    """NUL-delimited Git config output. A query with no matches returns no records."""
     where = ['-C', repo] if repo and (git_env is not None or os.path.isdir(repo)) else []
-    r = subprocess.run(['git', *where, 'config', '-z', *kind, '--get-all', key], capture_output=True,
+    r = subprocess.run(['git', *where, 'config', '-z', *args], capture_output=True,
                        stdin=subprocess.DEVNULL, env=git_env)
-    if r.returncode == 1:
+    if r.returncode == 1 and not r.stdout:
         return []
     if r.returncode or not r.stdout.endswith(b'\0'):
         raise GitError('git settings could not be read')
+    return r.stdout[:-1].split(b'\0')
+
+
+def config(repo, key, *kind, git_env=None):
+    """Every value of a Git setting, or [] when it is unset."""
     try:
-        return r.stdout[:-1].decode('utf-8').split('\0')
+        return [value.decode('utf-8') for value in config_records(repo, *kind, '--get-all', key, git_env=git_env)]
     except UnicodeError:
         raise GitError('git settings could not be read') from None
 
@@ -74,16 +80,17 @@ def setting(repo, name, *kind, both=False, git_env=None):
     return new + config(repo, f'{OLD}.{name}', *kind, git_env=git_env)
 
 
-def env(name):
+def env(name, environ=None):
     """$TELONION_<name>, else the old $PUSHGATE_<name>, else None."""
-    return os.environ.get(f'TELONION_{name}') or os.environ.get(f'PUSHGATE_{name}') or None
+    environ = os.environ if environ is None else environ
+    return environ.get(f'TELONION_{name}') or environ.get(f'PUSHGATE_{name}') or None
 
 
-def _home_config(*parts):
+def _home_config(*parts, exists=os.path.lexists):
     """~/.config/telonion/<parts>, or the old ~/.config/pushgate/<parts> when only that one exists."""
     new = os.path.join(os.path.expanduser('~'), '.config', 'telonion', *parts)
     old = os.path.join(os.path.expanduser('~'), '.config', OLD, *parts)
-    return old if not os.path.lexists(new) and os.path.lexists(old) else new
+    return old if not exists(new) and exists(old) else new
 
 
 # The private word list.
@@ -92,18 +99,28 @@ _PRIVATE_KEY_LABEL = r'(?:[A-Z]+ )*PRIVATE KEY-----'
 _KEY_BOUNDARY = re.compile(r'-----(BEGIN|END) ' + _PRIVATE_KEY_LABEL)
 
 
+def _key_line(text, inside):
+    """Whether to withhold this line, and whether the following line is inside a key block."""
+    withhold = inside
+    if 'PRIVATE KEY-----' in text:
+        for fence in _KEY_BOUNDARY.finditer(text):
+            withhold = True
+            inside = fence[1] == 'BEGIN'
+    return withhold, inside
+
+
 def repository_root(repo, git_env=None):
     bare = git(repo, 'rev-parse', '--is-bare-repository', env=git_env).strip() == 'true'
     root = git(repo, 'rev-parse', '--absolute-git-dir' if bare else '--show-toplevel', binary=True, env=git_env)
     return os.fsdecode(root.removesuffix(b'\n'))
 
 
-def _selected_words(repo, git_env=None):
+def _selected_words(repo, git_env=None, configured=None):
     """Environment paths start where the reader runs; Git settings start at the selected repository's root."""
-    path = env('WORDS')
+    path = env('WORDS', git_env if configured is not None else None)
     if path is not None:
         return os.path.join(os.getcwd(), os.path.expanduser(path))
-    set_in_git = setting(repo, 'words', '--type=path', git_env=git_env)
+    set_in_git = configured if configured is not None else setting(repo, 'words', '--type=path', git_env=git_env)
     if set_in_git:
         path = os.path.expanduser(set_in_git[-1])
         if os.path.isabs(path):
@@ -134,9 +151,11 @@ class ListError(OSError):
     """A word-list entry could not be read. Report its list and line number, never its contents."""
 
 
-def _lines(path):
+def _lines(path, watch=None):
     with open(path, encoding='utf-8-sig') as f:
         text = f.read()
+        if watch is not None:
+            watch(path, os.fstat(f.fileno()))
     if '\0' in text:
         raise UnicodeError('unexpected NUL in word list')
     return text.split('\n')
@@ -163,7 +182,7 @@ class Words:
         self.publish_exact = frozenset(publish_exact)
 
     @classmethod
-    def read(cls, path, label=None, *, repository=False, on_pattern=None):
+    def read(cls, path, label=None, *, repository=False, on_pattern=None, watch=None):
         """The list at `path` with the files it includes, or None when no file is there. A list that is there and
         cannot be read raises OSError, and so does an include whose file is not there or cannot be read (ListError):
         no part of a list that exists is skipped.
@@ -171,8 +190,10 @@ class Words:
         An include's path starts from ~ or from the folder of the list that names it. An included file is read under
         the same rules, its own includes too, and once however many lines name it. The native viewer's optional
         on_pattern receives each pattern as written, with private key blocks masked, never other directives."""
+        if watch is not None:
+            watch(path)
         try:
-            lines = _lines(path)
+            lines = _lines(path, watch)
         except FileNotFoundError:
             return None
         except UnicodeError:
@@ -189,11 +210,8 @@ class Words:
                     on_pattern('permitted' if target is allows else 'blocked', '[credential]' if key_line else text)
 
             for n, line in enumerate(lines, 1):
-                key_line = inside_key
-                if on_pattern is not None and 'PRIVATE KEY-----' in line:
-                    for fence in _KEY_BOUNDARY.finditer(line):
-                        key_line = True
-                        inside_key = fence[1] == 'BEGIN'
+                if on_pattern is not None:
+                    key_line, inside_key = _key_line(line, inside_key)
                 line = line.strip()
                 if not line or line.startswith('#'):
                     continue
@@ -222,10 +240,12 @@ class Words:
             if not name:
                 raise ListError(f'{where}: an include that names no file')
             file = os.path.join(folder, os.path.expanduser(name))
+            if watch is not None:
+                watch(file)
             if os.path.realpath(file) in seen:     # read already: once is enough, and a loop ends here
                 return
             try:
-                lines = _lines(file)
+                lines = _lines(file, watch)
             except FileNotFoundError:
                 raise ListError(f'{where}: the file it includes is not there') from None
             except UnicodeError:
@@ -276,18 +296,21 @@ def own_words_path(repo='.'):
     return _own_list(r.stdout.removesuffix('\n'))
 
 
-def _own_list(common):
+def _own_list(common, exists=os.path.lexists):
     info = os.path.join(common, 'info')
     new, old = os.path.join(info, 'telonion-words'), os.path.join(info, f'{OLD}-words')
-    return old if not os.path.lexists(new) and os.path.lexists(old) else new
+    return old if not exists(new) and exists(old) else new
 
 
-def read_words(repo='.', *, common=None, git_env=None, on_pattern=None, require_repo=True):
+def read_words(repo='.', *, common=None, git_env=None, on_pattern=None, require_repo=True,
+               configured=None, required=None, watch=None):
     """The main list (words_path) and the repository's own (own_words_path), read as one, or None when neither
-    exists. A list that exists and cannot be read raises OSError: a list that exists is never skipped."""
-    selected = _selected_words(repo, git_env)
-    path = selected if selected is not None else _home_config('words.txt')
-    main = Words.read(path, 'main word list', on_pattern=on_pattern)
+    exists. Directory inspection supplies the captured Git settings and observes each candidate path and opened
+    file. A list that exists and cannot be read raises OSError: a list that exists is never skipped."""
+    exists = watch or os.path.lexists
+    selected = _selected_words(repo, git_env, configured)
+    path = selected if selected is not None else _home_config('words.txt', exists=exists)
+    main = Words.read(path, 'main word list', on_pattern=on_pattern, watch=watch)
     if main is None and (selected is not None or os.path.lexists(path)):
         raise ListError('the configured word list is missing')
     if common is None and require_repo:
@@ -298,11 +321,13 @@ def read_words(repo='.', *, common=None, git_env=None, on_pattern=None, require_
             raise ListError('the repository word-list location could not be read') from None
         if not common:
             raise ListError('the repository word-list location could not be read')
-    own_path = _own_list(common) if common is not None else own_words_path(repo)
-    own = Words.read(own_path, 'repository word list', repository=True, on_pattern=on_pattern) if own_path else None
+    own_path = _own_list(common, exists) if common is not None else own_words_path(repo)
+    own = (Words.read(own_path, 'repository word list', repository=True, on_pattern=on_pattern, watch=watch)
+           if own_path else None)
     if own is None and own_path and os.path.lexists(own_path):
         raise ListError("the repository's word list could not be read")
-    required = set(config(repo, 'telonion.requiredWordList', git_env=git_env))
+    if required is None:
+        required = set(config(repo, 'telonion.requiredWordList', git_env=git_env))
     if required - {'main', 'repository'}:
         raise ListError('invalid required word-list setting')
     sources = {'main': main, 'repository': own}
@@ -445,7 +470,12 @@ def credential_spans(text):
 # Masking: everything printed goes through cleaner().
 
 def mask(text, spans):
-    """`text` with each (start, end, label) span replaced by [label]; spans that overlap are taken as one."""
+    """Replace (start, end, label) spans with [label], merging overlaps. Withhold key-boundary fields in full."""
+    # Serialized keys can share a field with either boundary. No part of that field is a safe excerpt.
+    if 'PRIVATE KEY-----' in text and _KEY_BOUNDARY.search(text):
+        return '[credential]'
+    if not spans:
+        return text
     merged = []
     for s, e, label in sorted(spans):
         if merged and s <= merged[-1][1]:
@@ -468,7 +498,7 @@ def cleaner(words):
         spans = [(s, e, 'private') for s, e in (words.spans(text) if words else [])]
         spans += [(s, e, 'credential') for s, e in credential_spans(text)[1]]
         spans += [(m.start(), m.end(), 'address') for m in _ADDRESS.finditer(text)]
-        masked = mask(text, spans) if spans else text
+        masked = mask(text, spans)
         return ''.join(c if c.isprintable() else ascii(c)[1:-1] for c in masked)
     return clean
 
@@ -481,6 +511,7 @@ def _excerpt(text):
 # What a push sends.
 
 OBJECT_ID = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?$')
+_RAW_OID = re.compile(OBJECT_ID.pattern.encode('ascii'))
 _HUNK = re.compile(r'@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 
 
@@ -517,11 +548,61 @@ def fetched(repo, remote):
     return git(repo, 'for-each-ref', '--format=%(objectname)', f'refs/remotes/{remote}/').split()
 
 
-def advertised(repo, remote, timeout=60):
-    """What `remote` holds now, by asking it (git ls-remote): the object each of its refs names, tags peeled too.
-    GitError when it cannot be asked."""
-    out = git(repo, 'ls-remote', '--', remote, timeout=timeout, env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
-    return [line.split('\t')[0] for line in out.split('\n') if '\t' in line]
+def endpoint_location(repo, url, git_env=None):
+    """The literal transport address, or a local path resolved at the worktree root."""
+    if not url or '\n' in url or '\r' in url:
+        raise GitError('the push endpoint could not be identified')
+    if ':' not in url.split('/')[0]:
+        if not os.path.isabs(url):
+            url = os.path.join(repository_root(repo, git_env), url)
+        return os.path.realpath(url)
+    return url
+
+
+def _listing_matches(repo, url, resolved):
+    address, newline, extra = resolved.partition(b'\n')
+    if not address or not newline or extra or b'\r' in address:
+        return False
+    location = os.fsdecode(address)
+    if location == url:
+        return True
+    if location.startswith('~') or url.startswith('~'):
+        return False  # Git expands home-relative paths in the transport.
+    return endpoint_location(repo, location) == endpoint_location(repo, url)
+
+
+def advertised(repo, url, timeout=60):
+    """List only refs Git attributes to the negotiated receiver, including peeled tags."""
+    location = url if url.startswith('~') else endpoint_location(repo, url)
+    branch = git(repo, 'branch', '--show-current', binary=True).removesuffix(b'\n')
+    if branch:
+        remote = 'telonion-' + secrets.token_hex(16)
+        options = ['-c', f'branch.{os.fsdecode(branch)}.remote={remote}']
+    else:
+        remote = 'origin'
+        options = ['-c', 'remote.origin.url=']
+    options.extend(['-c', f'remote.{remote}.url={location}'])
+    env = dict(os.environ, LC_ALL='C', GIT_TERMINAL_PROMPT='0')
+    # An implicit remote makes ls-remote identify the source of this very advertisement on stderr.
+    # The preliminary resolution avoids contacting a known different endpoint.
+    resolved = git(repo, *options, 'ls-remote', '--get-url', env=env, binary=True, timeout=timeout)
+    if not _listing_matches(repo, location, resolved):
+        raise GitError('the remote listing did not identify the push endpoint')
+    out, source = git(repo, *options, 'ls-remote', '--no-quiet', env=env, binary=True, timeout=timeout,
+                      with_stderr=True)
+    if source != b'From ' + resolved:
+        raise GitError('the remote listing did not identify the push endpoint')
+    refs = []
+    lines = out.split(b'\n')
+    if lines.pop():
+        raise GitError('the remote ref listing was incomplete')
+    for line in lines:
+        name, separator, ref = line.partition(b'\t')
+        oid = os.fsdecode(name)
+        if not separator or not ref or not OBJECT_ID.fullmatch(oid):
+            raise GitError('the remote ref listing was incomplete')
+        refs.append(oid)
+    return refs
 
 
 class _Reading:
@@ -530,19 +611,26 @@ class _Reading:
 
     def __init__(self, words, allow_code=None, credit_check=None):
         self.words, self.clean, self.seen = words, cleaner(words), set()
+        self.clean_path = lru_cache(maxsize=1)(self.clean)
         self.allow_code = None if allow_code is None else list(allow_code)
         self.credit_check = credit_check
         self.credits = []
         self.private, self.credentials, self.code = [], [], []
 
-    def look(self, where, text, key):
-        if self.words is not None and ('p', key) not in self.seen and self.words.spans(text):
-            self.seen.add(('p', key))
-            self.private.append((self.clean(where), _excerpt(self.clean(text))))
+    def look(self, where, text, key, *, withhold=False):
+        private = self.words is not None and ('p', key) not in self.seen and self.words.spans(text)
         what = credential_spans(text)[0]
-        if what and ('c', key) not in self.seen:
+        credential = what and ('c', key) not in self.seen
+        if not (private or credential):
+            return
+        where = self.clean(where)
+        excerpt = '[credential]' if withhold else _excerpt(self.clean(text))
+        if private:
+            self.seen.add(('p', key))
+            self.private.append((where, excerpt))
+        if credential:
             self.seen.add(('c', key))
-            self.credentials.append((self.clean(where), what, _excerpt(self.clean(text))))
+            self.credentials.append((where, what, excerpt))
 
     def look_name(self, where, name):
         """A file that is added or renamed: its name, and what the name says it holds or does."""
@@ -555,47 +643,63 @@ class _Reading:
             self.code.append((self.clean(where), _excerpt(self.clean(name))))
 
     def look_message(self, where, body, key):
+        inside_key = False
         for line in body.split('\n'):
-            self.look(where, line, (*key, line))
+            withhold, inside_key = _key_line(line, inside_key)
+            self.look(where, line, (*key, line), withhold=withhold)
         if self.credit_check is not None:
             self.credits.extend(self.credit_check(body, f'{self.clean(where)} message'))
 
 
 def _walk(patch, on_line, on_name):
-    """A patch with raw lines, walked: on_line(sha, path, n, text) for each line it adds (n: the line's number in the
-    new file), and on_name(sha, name) for each file it adds or renames. `sha` is the commit whose diff follows, from
-    git diff-tree --stdin; '' for a diff that is not a commit's."""
+    """Call on_line(sha, path, number, text, withhold) for additions, and on_name(sha, path) for adds and renames.
+    Withhold excerpts inside observed key blocks. Return commits with edited renames, in order."""
     sha, path, n, old, new = '', '', 0, 0, 0
+    edited_renames = {}
+    inside_key = False
     # Git frames the patch with LF. A carriage return inside an added line is part of that same record.
     for raw in io.BytesIO(patch):
         line = raw.removesuffix(b'\n').removesuffix(b'\r').decode('utf-8', 'replace')
         if old > 0 or new > 0:                     # inside a hunk, whose header counts its lines: none is a header
             if line.startswith('+'):
                 new -= 1
-                on_line(sha, path, n, line[1:])
+                text = line[1:]
+                withhold, inside_key = _key_line(text, inside_key)
+                on_line(sha, path, n, text, withhold)
                 n += 1
             elif line.startswith('-'):
                 old -= 1
             elif line.startswith(' '):
                 old, new, n = old - 1, new - 1, n + 1
+                _, inside_key = _key_line(line[1:], inside_key)
             continue
         if OBJECT_ID.fullmatch(line):              # the commit whose diff follows (a merge's comes once a parent)
             sha = line
         elif line.startswith(':') and '\t' in line:   # a raw line: the status, then the file names
             f = line.split('\t')
-            if f[0].split()[-1][:1] in ('A', 'R'):
+            fields = f[0].split()
+            status = fields[-1][:1]
+            if status in ('A', 'R'):
                 on_name(sha, _unquote(f[-1]))
+                if status == 'R' and fields[2] != fields[3]:
+                    edited_renames[sha] = None
         elif line.startswith('+++ '):
             p = _unquote(line[4:].rstrip('\t'))
             path = p[2:] if p.startswith('b/') else p
+            inside_key = False
         else:
             m = _HUNK.match(line)
             if m:
                 old, n, new = int(m.group(1) or 1), int(m.group(2)), int(m.group(3) or 1)
+    return list(edited_renames)
 
 
-_DIFF = ('--patch-with-raw', '-M', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/',
-         '--dst-prefix=b/')
+_PATCH = ('--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/')
+
+
+def _read_patch(repo, diff, on_line, on_name, feed=None):
+    patch = git(repo, *diff, '-r', '-M', '--patch-with-raw', '--no-abbrev', *_PATCH, '--', binary=True, stdin=feed)
+    return _walk(patch, on_line, on_name)
 
 
 OPAQUE_NAME = re.compile(r'\.(?:pdf|docx?|xlsx?|pptx?|od[pts]|zip|gz|7z|png|jpe?g|gif|webp|mp[34]|wav)$', re.I)
@@ -722,7 +826,7 @@ def _inspect_blob(repo, oid, expected_size, place, found):
             raise GitError('a changed file was not read in full')
 
 
-def file_versions(repo, found, *diff, feed=None):
+def file_versions(repo, found, *diff, feed=None, rename_commits=(), on_line=None):
     """Changed (path, object) pairs whose contents a line diff cannot inspect. Use Git's binary
     classification, including attributes. Turning off rename detection here gives a new path its own decision."""
     raw = git(repo, *diff, '-r', '--no-renames', '--raw', '--numstat', '--no-abbrev', '--no-ext-diff',
@@ -744,7 +848,7 @@ def file_versions(repo, found, *diff, feed=None):
             key = changed.get(os.fsdecode(entry[4:]))
             if key:
                 binary.add(key)
-        elif re.fullmatch(rb'[a-f0-9]{40}(?:[a-f0-9]{24})?', entry):
+        elif _RAW_OID.fullmatch(entry):
             commit = entry.decode('ascii')
             changed = {}
     sizes = blob_sizes(repo, {oid for path, oid in versions if (path, oid) not in submodules})
@@ -752,7 +856,7 @@ def file_versions(repo, found, *diff, feed=None):
     candidates = {oid for path, oid in versions.keys() - binary - submodules if not OPAQUE_NAME.search(path)}
     binary_content = _binary_blobs(repo, candidates - pointers, sizes)
     inspected = set()
-    opaque = []
+    opaque = {}
     for key, sha in versions.items():
         path, oid = key
         if oid in pointers:
@@ -767,8 +871,52 @@ def file_versions(repo, found, *diff, feed=None):
         if kind != 'submodule' and oid not in inspected:
             _inspect_blob(repo, oid, sizes[oid], (sha[:7] + ' ' if sha else '') + safe_path, found)
             inspected.add(oid)
-        opaque.append((safe_path, fingerprint(path, oid), sha, kind))
-    return opaque
+        opaque[key] = (safe_path, fingerprint(path, oid), sha, kind)
+    if rename_commits:
+        rename_feed = ''.join(s + '\n' for s in rename_commits).encode('ascii') if feed is not None else None
+        for sha, path, before, after in _binary_renames(repo, diff, rename_feed):
+            if (path, after) not in versions:
+                raise GitError('a renamed file did not match its inventory')
+            if (path, after) in opaque:
+                continue
+            # Only the old side made this comparison binary. The destination still has a text delta.
+            delta = git(repo, 'diff', '--text', '--no-relative', *_PATCH, before, after, '--', binary=True)
+            _walk(delta, lambda _sha, _path, n, text, withhold: on_line(sha, path, n, text, withhold), lambda *_: None)
+    return list(opaque.values())
+
+
+def _binary_renames(repo, diff, feed):
+    """Edited rename pairs for which Git reports binary numstat instead of a line diff."""
+    raw = git(repo, *diff, '-r', '-M', '--diff-filter=R', '--raw', '--numstat', '--no-abbrev', '--no-ext-diff',
+              '--no-textconv', '-z', '--', binary=True, stdin=feed)
+    records = iter(raw.split(b'\0'))
+    commit, pairs = '', {}
+    for entry in records:
+        if not entry:
+            continue
+        if _RAW_OID.fullmatch(entry):
+            if pairs:
+                raise GitError('the renamed file inventory was incomplete')
+            commit = entry.decode('ascii')
+            continue
+        source, destination = next(records, None), next(records, None)
+        if not source or not destination:
+            raise GitError('a renamed file could not be read')
+        if entry.startswith(b':'):
+            fields = entry.split()
+            if (len(fields) != 5 or not fields[4].startswith(b'R')
+                    or not all(_RAW_OID.fullmatch(oid) for oid in fields[2:4])):
+                raise GitError('a renamed file could not be read')
+            pairs[source, destination] = fields[2:4]
+        else:
+            pair = pairs.pop((source, destination), None)
+            if pair is None or not re.fullmatch(rb'(?:\d+\t\d+|-\t-)\t', entry):
+                raise GitError('the renamed file inventory was incomplete')
+            before, after = pair
+            if entry == b'-\t-\t' and before != after:
+                yield commit, os.fsdecode(destination), before.decode('ascii'), after.decode('ascii')
+    if pairs:
+        raise GitError('the renamed file inventory was incomplete')
 
 
 def tag_records(repo, tips):
@@ -793,13 +941,15 @@ def tag_records(repo, tips):
             oid = fields['object']
 
 
-def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref_names=(), *, credit_check=None):
+def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref_names=(), *, credit_check=None,
+              advertised_objects=()):
     """What a push of `tips` makes public beyond the commits under `stop`, read against `words` (a Words, or None when
     there is no list) and the credential formats.
 
     Each commit is read on its own: the lines it adds (a merge's, against each parent), the names of the files it adds
     or renames, its message, its author and committer, and the tag objects actually proposed. In an offline estimate
     (`tag_refs=None`), include the annotated tags that might follow these commits. `ref_names` are destination refs.
+    An exact tag object ID in `advertised_objects` is already on the destination.
     When supplied, `credit_check` reads those same messages and its findings are returned in `credits`.
 
     -> {commits, lines, files, private: [(where, excerpt)], credentials: [(where, what, excerpt)],
@@ -807,9 +957,9 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
     tips = list(tips)
     found, out, names = _Reading(words, allow_code, credit_check), dict(commits=0, lines=0, files=0), set()
 
-    def added(sha, path, n, text):
+    def added(sha, path, n, text, withhold):
         out['lines'] += 1
-        found.look(f'{sha[:7]} {path}:{n}', text, ('line', path, text))
+        found.look(f'{sha[:7]} {found.clean_path(path)}:{n}', text, ('line', path, text), withhold=withhold)
 
     def named(sha, name):
         if name not in names:
@@ -818,11 +968,11 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
         found.look_name(f'{sha[:7]} new file', name)
 
     shas = commits(repo, tips, stop)
-    feed = ''.join(s + '\n' for s in shas)
     opaque = []
     if shas:
-        _walk(git(repo, 'diff-tree', '--stdin', '-m', '-r', '--root', *_DIFF, binary=True, stdin=feed.encode('ascii')),
-              added, named)
+        diff = ('diff-tree', '--stdin', '--root', '-m')
+        feed = ''.join(s + '\n' for s in shas).encode('ascii')
+        renamed = _read_patch(repo, diff, added, named, feed)
 
         def embedded(where, text):
             found.look_message(where, text, ('mergetag', where))
@@ -832,7 +982,7 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
             found.look(f'commit {short} author', author, ('author', author))
             found.look(f'commit {short} committer', committer, ('committer', committer))
             found.look_message(f'commit {short}', body, ('message', oid))
-        opaque = file_versions(repo, found, 'diff-tree', '--stdin', '--root', '-m', feed=feed.encode('ascii'))
+        opaque = file_versions(repo, found, *diff, feed=feed, rename_commits=renamed, on_line=added)
     tag_tips = tips + list(tag_refs or ())
     if tag_refs is None and shas:                   # an offline estimate includes tags that might follow these commits
         sent = set(shas)
@@ -841,10 +991,14 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
             oid, _, target = line.partition('\t')
             if target in sent:
                 tag_tips.append(oid)
+    advertised_oids = set(advertised_objects)
     for oid, name, tagger, body in tag_records(repo, tag_tips):
-        found.look(f'tag {name}', name, ('tag name', oid))
-        found.look(f'tag {name} tagger', tagger, ('tagger', oid))
-        found.look_message(f'tag {name}', body, ('tag', oid))
+        if oid in advertised_oids:
+            continue
+        where = f'tag {found.clean(name)}'
+        found.look(where, name, ('tag name', oid))
+        found.look(f'{where} tagger', tagger, ('tagger', oid))
+        found.look_message(where, body, ('tag', oid))
     for ref in ref_names:
         found.look('ref on the remote', ref, ('ref', ref))
     if credit_check is not None:
@@ -868,9 +1022,9 @@ def read_commit(repo, words=None, staged=True, message=None):
     GitError when a git command fails: never a clean reading."""
     found, out, names = _Reading(words), dict(lines=0, files=0), set()
 
-    def added(sha, path, n, text):
+    def added(sha, path, n, text, withhold):
         out['lines'] += 1
-        found.look(f'{path}:{n}', text, ('line', path, text))
+        found.look(f'{found.clean_path(path)}:{n}', text, ('line', path, text), withhold=withhold)
 
     def named(sha, name):
         if name not in names:
@@ -883,12 +1037,12 @@ def read_commit(repo, words=None, staged=True, message=None):
             base = git(repo, 'rev-parse', '--verify', '-q', 'HEAD^{commit}').strip()
         except GitError:                           # no commit yet: what is staged is read against nothing
             base = git(repo, 'hash-object', '-t', 'tree', '--stdin', stdin='').strip()
-        _walk(git(repo, 'diff-index', '--cached', *_DIFF, base, binary=True), added, named)
-        file_versions(repo, found, 'diff-index', '--cached', base)
+        diff = ('diff-index', '--cached', base)
+        renamed = _read_patch(repo, diff, added, named)
+        file_versions(repo, found, *diff, rename_commits=renamed, on_line=added)
         for who in ('author', 'committer'):
             ident = _IDENT_DATE.sub('', git(repo, 'var', f'GIT_{who.upper()}_IDENT').strip())
             found.look(who, ident, (who, ident))
     if message is not None:
-        for line in message.split('\n'):
-            found.look('commit message', line, ('message', line))
+        found.look_message('commit message', message, ('message',))
     return dict(out, private=found.private, credentials=found.credentials)

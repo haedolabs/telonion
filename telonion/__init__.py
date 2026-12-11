@@ -3,7 +3,7 @@ import hashlib
 import os
 
 NAME = 'Telonion'
-VERSION = '0.5.0'
+VERSION = '0.5.1'
 GUI_PORT = 31337
 
 
@@ -25,7 +25,12 @@ def listed(items, word='and'):
     return f'{", ".join(items[:-1])}, {word} {items[-1]}'
 
 
-def short_path(path):
-    """A path under the home folder, written from ~."""
+def short_path(path, clean=None):
+    """Display a path under the home folder from ~, masking both spellings when a policy is supplied."""
+    if clean is not None:
+        path = clean(os.fspath(path))
     home = os.path.expanduser('~')
-    return '~' + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+    if path == home or path.startswith(home + os.sep):
+        short = '~' + path[len(home):]
+        return clean(short) if clean is not None else short
+    return path

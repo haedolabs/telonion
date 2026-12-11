@@ -1,5 +1,6 @@
 """The repository window and its hub extension, using temporary repositories and loopback only."""
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -9,10 +10,11 @@ import subprocess
 import sys
 import unittest
 from urllib.parse import urlencode, urlsplit
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from _helpers import BIN, TOKEN, Box
-from telonion import cli
+from telonion import cli, gui, policy
+from telonion.destinations import set_destination
 
 
 class Window(Box):
@@ -72,6 +74,125 @@ class Window(Box):
     def menu_path(self):
         from telonion.extension import window_path
         return window_path(self.repo_dir) + '/menu'
+
+    def offline_window(self, repo):
+        def no_bind(server):
+            server.server_port = 0
+
+        with patch.object(gui.ThreadingHTTPServer, 'server_bind', no_bind), \
+                patch.object(gui.ThreadingHTTPServer, 'server_activate'), patch.object(gui, 'sys') as system:
+            system.platform = 'darwin'
+            window = gui.Window(repo, 0)
+        self.addCleanup(window.server_close)
+        return window
+
+    def native_payload(self, window):
+        child = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b'\x01'))
+        with patch('telonion.reveal.select.select', return_value=([child.stdout], [], [])):
+            window.viewer._session(child)
+        return child.communicate.call_args.kwargs['input']
+
+    def assert_policy_unavailable(self, window):
+        with self.subTest(view='page'):
+            page = window.page()
+            self.assertTrue('Policy unavailable' in page)
+            self.assertIn('<code>Selected repository</code>', page)
+            for hidden in ('<section', '<form', window.form_token):
+                self.assertNotIn(hidden, page)
+        with self.subTest(view='authenticated pipe'):
+            self.assertEqual(self.native_payload(window), b'')
+
+    def test_bound_nested_checkout_cannot_fall_back_to_its_parent(self):
+        nested = Path(self.repo('quokka-project/nested'))
+        Path(self.repo_dir, '.git/info/telonion-words').write_text('parent term\n')
+        window = self.offline_window(nested)
+        self.assertIn('1 private-word pattern', window.page())
+        (nested / '.git').rename(Path(self.box, 'saved-git-dir'))
+        self.assert_policy_unavailable(window)
+
+    def test_bound_worktree_directory_cannot_be_replaced_around_the_same_git_dir(self):
+        root = Path(self.repo_dir)
+        window = self.offline_window(root)
+        saved = root.rename(Path(self.box, 'saved-root'))
+        self.assert_policy_unavailable(window)
+        root.mkdir()
+        (saved / '.git').rename(root / '.git')
+        self.assert_policy_unavailable(window)
+
+    def test_bound_git_directory_cannot_be_replaced_at_the_same_path(self):
+        window = self.offline_window(self.repo_dir)
+        git_dir = Path(self.repo_dir, '.git')
+        git_dir.rename(Path(self.box, 'saved-git-dir'))
+        Path(self.repo('replacement'), '.git').rename(git_dir)
+        self.assert_policy_unavailable(window)
+
+    def test_bound_linked_worktree_reads_its_own_edits_and_rejects_different_git_dirs(self):
+        linked, sibling = Path(self.box, 'linked'), Path(self.box, 'sibling')
+        for worktree in (linked, sibling):
+            self.git(self.repo_dir, 'worktree', 'add', '--detach', str(worktree))
+        self.git(self.repo_dir, 'config', 'extensions.worktreeConfig', 'true')
+        self.git(linked, 'config', '--worktree', 'telonion.words', 'patterns')
+        del os.environ['TELONION_WORDS']
+        patterns = linked / 'patterns'
+        patterns.write_text('first term\n')
+        subdir = linked / 'folder'
+        subdir.mkdir()
+        window = self.offline_window(subdir)
+        self.assertEqual(json.loads(self.native_payload(window))['blocked'], ['first term'])
+        patterns.write_text('second term\nthird term\n')
+        self.assertIn('2 private-word patterns', window.page())
+        self.assertEqual(json.loads(self.native_payload(window))['blocked'], ['second term', 'third term'])
+        common_file = Path(self.git(linked, 'rev-parse', '--absolute-git-dir').strip(), 'commondir')
+        original = common_file.read_bytes()
+        common_file.write_text(str(Path(self.repo('other'), '.git')) + '\n')
+        self.assert_policy_unavailable(window)
+        common_file.write_bytes(original)
+        (linked / '.git').write_bytes((sibling / '.git').read_bytes())
+        self.assert_policy_unavailable(window)
+
+    def test_bound_bare_repository_reads_edits_and_rejects_replacement(self):
+        bare = Path(self.bare())
+        self.git(bare, 'config', 'telonion.words', 'patterns')
+        (bare / 'patterns').write_text('main term\n')
+        del os.environ['TELONION_WORDS']
+        window = self.offline_window(bare)
+        (bare / 'info/telonion-words').write_text('bare term\n')
+        self.assertIn('2 private-word patterns', window.page())
+        self.assertIn('bare term', json.loads(self.native_payload(window))['blocked'])
+        bare.rename(Path(self.box, 'saved.git'))
+        self.bare()
+        self.assert_policy_unavailable(window)
+
+    def test_bound_checkout_changed_during_an_authenticated_read_sends_no_terms(self):
+        window = self.offline_window(self.repo_dir)
+        replacement = Path(self.repo('replacement'))
+        read_words = policy.read_words
+
+        def replace_after_words(*args, **kwargs):
+            words = read_words(*args, **kwargs)
+            Path(self.repo_dir).rename(Path(self.box, 'saved-root'))
+            replacement.rename(self.repo_dir)
+            return words
+
+        with patch.object(policy, 'read_words', side_effect=replace_after_words):
+            self.assertEqual(self.native_payload(window), b'')
+
+    def test_bound_release_endpoint_approval_is_distinct_from_missing_blocking_patterns(self):
+        self.git(self.repo_dir, 'remote', 'add', 'archive', self.bare())
+        set_destination(self.repo_dir, 'archive', 'release')
+        del os.environ['TELONION_WORDS']
+        own = Path(self.repo_dir, '.git/info/telonion-words')
+        window = self.offline_window(self.repo_dir)
+        held = 'Release pushes to archive are held: no blocking private-word patterns are configured.'
+        for content in (None, '# empty\n', 'allow: sample exception\n', 'sample term\n'):
+            with self.subTest(content=content):
+                if content is not None:
+                    own.write_text(content)
+                page = window.page()
+                blocked, permitted = page.split('<section id="permitted">')
+                self.assertIn('archive (approved release endpoint)', permitted)
+                self.assertEqual(held in blocked, content != 'sample term\n')
+                self.assertNotIn('sample exception', page)
 
     def test_gui_and_extension_default_to_port_31337(self):
         with patch('telonion.gui.serve', return_value=0) as serve:
@@ -141,21 +262,22 @@ class Window(Box):
                                       '--destination', target, '--', 'art.png').returncode, 0)
         self.assertEqual(self.command('destination', '-C', self.repo_dir, '--release', 'release').returncode, 0)
         self.assertEqual(self.command('approve', '-C', self.repo_dir, 'release', 'notes.txt').returncode, 0)
-        os.environ['GIT_DIR'] = self.bare('unrelated.git')
-        self.launch()
-        del os.environ['GIT_DIR']
+        with patch.dict(os.environ, GIT_DIR=self.bare('unrelated.git'), GIT_CONFIG_COUNT='1',
+                        GIT_CONFIG_KEY_0='telonion.allowCode', GIT_CONFIG_VALUE_0='other-project/Makefile'):
+            self.launch()
         blocked, permitted = self.sections()
         self.assertIn('other (not approved)', blocked)
-        self.assertIn('release (release destination)', permitted)
+        self.assertIn('release (approved release endpoint)', permitted)
         self.assertIn('1 Git file approval', permitted)
         self.assertIn('1 publish destination approval', permitted)
         self.assertIn('1 binary file approval', permitted)
+        self.assertNotIn('other-project/Makefile', permitted)
         self.assertNotIn('art.png', permitted)
         self.assertNotIn(target, permitted)
         self.git(self.repo_dir, 'remote', 'set-url', '--push', 'release', self.bare('changed.git'))
         blocked, permitted = self.sections()
         self.assertIn('release (endpoint changed)', blocked)
-        self.assertNotIn('release (release destination)', permitted)
+        self.assertNotIn('release (approved release endpoint)', permitted)
         self.assertNotIn('changed.git', blocked + permitted)
         self.assertEqual(self.command('destination', '-C', self.repo_dir, '--remove', 'release').returncode, 0)
         self.assertIn('release (approval withdrawn)', self.sections()[0])

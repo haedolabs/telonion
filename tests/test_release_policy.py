@@ -186,6 +186,21 @@ class ReleasePolicy(Box):
         self.assertEqual(self.command('status', '--release', 'origin').returncode, 0)
         self.assertEqual(self.command('status', '--strict', '--release', 'origin').returncode, 1)
 
+    def test_release_readiness_accounts_for_a_separate_uploader(self):
+        self.assertEqual(self.command('destination', '--release', 'origin').returncode, 0)
+        self.git(self.r, 'config', 'telonion.transferHook', 'true')
+        self.assertTrue(hook.install(self.r)[0])
+        self.assertEqual(self.command('status', '--release', 'origin').returncode, 0)
+        chain = Path(hook.hook_path(self.r) + '.chained')
+        chain.write_text('#!/bin/sh\nexit 0\n')
+        chain.chmod(0o700)
+        self.assertTrue(hook.install(self.r, update=True)[0])
+        for flags in ((), ('--strict',)):
+            result = self.command('status', *flags, '--release', 'origin')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('separate upload hook', result.stdout)
+        self.assertEqual(self.command('status').returncode, 0)
+
     def test_updating_the_wrapper_preserves_the_selected_release(self):
         self.assertTrue(hook.install(self.r, update=True, pin=True)[0])
         with patch.object(hook.runtime, 'pin', side_effect=AssertionError('implicit upgrade')):

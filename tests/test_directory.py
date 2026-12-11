@@ -85,6 +85,89 @@ class Directory(Box):
         del os.environ['TELONION_WORDS']
         self.assertEqual(self.check(0)['reasons'], [])
 
+    def test_policy_changes_while_loading_discard_the_reading(self):
+        from telonion import directory, scan
+
+        self.enroll()
+        included = Path(self.box, 'included-list')
+        included.write_text('sandpiper\n')
+        self.words(f'include: {included}\n')
+        own = Path(self.repo_dir, '.git/info/telonion-words')
+        own.write_text('wren\n')
+        read_lines = scan._lines
+        for source in ('config', 'included list'):
+            with self.subTest(source=source):
+                def read(path, *args):
+                    lines = read_lines(path, *args)
+                    if Path(path) == own:
+                        if source == 'config':
+                            self.git(self.repo_dir, 'config', 'telonion.allowCode', 'Makefile')
+                        else:
+                            included.write_text('marsh wren\n')
+                    return lines
+
+                with patch.object(scan, '_lines', read):
+                    record, messages = directory.inspect_directory(self.repo_dir, self.root, TARGET, save=True)
+                self.assertEqual((record['reasons'], record['tree_digest'], messages), (['policy_unavailable'], None, []))
+                receipt, = self.saved.glob('*.json')
+                self.assertEqual(json.loads(receipt.read_text()), record)
+                receipt.unlink()
+
+    def test_new_repository_list_during_legacy_list_read_is_a_policy_change(self):
+        from telonion import directory, scan
+
+        self.enroll()
+        info = Path(self.repo_dir, '.git/info')
+        old = info / 'pushgate-words'
+        old.write_text('sandpiper\n')
+        read_lines = scan._lines
+
+        def read(path, *args):
+            lines = read_lines(path, *args)
+            if Path(path) == old:
+                (info / 'telonion-words').write_text('wren\n')
+            return lines
+
+        with patch.object(scan, '_lines', read):
+            record, _ = directory.inspect_directory(self.repo_dir, self.root, TARGET)
+        self.assertEqual(record['reasons'], ['policy_unavailable'])
+
+    def test_config_snapshot_preserves_local_approvals_and_effective_legacy_settings(self):
+        from telonion.destinations import publish_key
+
+        del os.environ['TELONION_WORDS']
+        Path(self.box, 'word list').write_text('sandpiper\n')
+        extra = Path(self.box, 'other-config')
+        extra.write_text(f'[telonion]\n publishDestination = {publish_key(TARGET)}\n publishFile = unused\n'
+                         '[pushgate]\n allowCode = Makefile\n words = "~/word list"\n')
+        self.git(self.repo_dir, 'config', 'include.path', str(extra))
+        self.git(self.repo_dir, 'config', '--global', 'telonion.publishDestination', publish_key(TARGET))
+        page = self.root / 'Makefile'
+        page.write_text('sandpiper\n')
+        nested = Path(self.repo_dir, 'nested')
+        nested.mkdir()
+        self.assertEqual(self.check(1, repo=nested)['reasons'], ['destination_unapproved', 'private_word'])
+        self.enroll()
+        page.write_text('index:\n')
+        self.check(0, repo=nested)
+
+    def test_repository_spelling_does_not_change_its_local_approvals(self):
+        alias = Path(self.repo_dir).with_name('REPO')
+        if not alias.is_dir():
+            self.skipTest('case-sensitive filesystem')
+        self.enroll()
+        self.check(0, repo=alias)
+
+    def test_bare_repository_keeps_its_own_approval_and_relative_word_list(self):
+        bare = self.bare('policy.git')
+        del os.environ['TELONION_WORDS']
+        self.git(bare, 'config', 'pushgate.words', 'policy-list')
+        Path(bare, 'policy-list').write_text('wren\n')
+        self.assertEqual(self.command('destination', '-C', bare, '--publish', TARGET).returncode, 0)
+        self.check(0, repo=bare)
+        (self.root / 'index').write_text('wren')
+        self.assertEqual(self.check(1, repo=bare)['reasons'], ['private_word'])
+
     def test_exact_publish_text_uses_the_original_line_in_its_repository_only(self):
         from telonion.scan import read_words
 
@@ -194,6 +277,28 @@ class Directory(Box):
         self.assertEqual(self.check(0, target=target)['destination_id'], 'sha256:' + key)
         self.assertNotEqual(self.check(1, target=target.lower())['destination_id'], 'sha256:' + key)
 
+    def test_withdrawal_reports_an_absent_version_and_works_while_disabled(self):
+        self.enroll()
+        asset = self.root / 'image.png'
+        asset.write_bytes(b'first')
+        self.assertEqual(self.approve(asset.name).returncode, 0)
+        asset.write_bytes(b'second')
+        absent = self.approve(asset.name, '--remove')
+        self.assertEqual(absent.returncode, 0)
+        self.assertIn('no approval', absent.stdout.lower())
+        self.assertNotIn('withdrawn', absent.stdout.lower())
+        self.assertEqual(self.approve(asset.name).returncode, 0)
+        self.enroll(TARGET, '--remove')
+        asset.write_bytes(b'first')
+        removed = self.approve(asset.name, '--remove')
+        self.assertEqual(removed.returncode, 0)
+        self.assertIn('withdrawn', removed.stdout.lower())
+        self.assertNotEqual(self.approve(asset.name).returncode, 0)
+        self.enroll()
+        self.assertEqual(self.check(1)['reasons'], ['binary_unapproved'])
+        asset.write_bytes(b'second')
+        self.check(0)
+
     def test_approval_uses_the_exact_path_listed_in_the_tree(self):
         self.enroll()
         folder = self.root / 'assets'
@@ -238,6 +343,7 @@ class Directory(Box):
         held = self.check(1, '--receipt', target=target)
         self.assertEqual(held['reasons'], ['credential', 'private_word'])
         self.assertEqual(held['binary_approved'], 1)
+        self.assertEqual(self.check(1, target=target), held)
         (self.root / name).unlink()
         passed = self.check(0, '--receipt', target=target)
         os.unlink(self.words_file)
@@ -463,3 +569,45 @@ class Directory(Box):
             if spelling.is_dir():
                 self.assertEqual(self.check(2, '--receipt', directory=spelling)['reasons'], ['receipt_unavailable'])
                 self.assertFalse(self.saved.exists())
+
+    def test_linked_receipt_store_is_unavailable(self):
+        self.enroll()
+        elsewhere = Path(self.box, 'other-storage')
+        elsewhere.mkdir()
+        self.saved.symlink_to(elsewhere, target_is_directory=True)
+        self.assertEqual(self.check(2, '--receipt')['reasons'], ['receipt_unavailable'])
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.saved.unlink()
+        info = self.saved.parent
+        original = info.with_name('original-info')
+        info.rename(original)
+        info.symlink_to(original, target_is_directory=True)
+        self.assertEqual(self.check(2, '--receipt')['reasons'], ['receipt_unavailable'])
+        self.assertFalse((original / self.saved.name).exists())
+
+    def test_interrupted_receipt_write_leaves_no_partial_record(self):
+        from telonion import directory, receipts
+
+        self.enroll()
+        with patch.object(receipts.json, 'dump', side_effect=OSError('write interrupted')):
+            record, messages = directory.inspect_directory(self.repo_dir, self.root, TARGET, save=True)
+        self.assertEqual((record['reasons'], record['tree_digest'], messages), (['receipt_unavailable'], None, []))
+        self.assertEqual(list(self.saved.iterdir()), [])
+        self.assertEqual(self.check(0, '--receipt'), self.check(0))
+
+    def test_receipt_checks_the_identities_of_nested_stage_directories(self):
+        from telonion import directory
+
+        self.enroll()
+        (self.root / 'assets').mkdir()
+        info = self.saved.parent.stat()
+        entries = directory._entries
+
+        def shared_directory(*args, **kwargs):
+            for parent, name, path, stamp in entries(*args, **kwargs):
+                yield parent, name, path, info if path == 'assets' else stamp
+
+        with patch.object(directory, '_entries', shared_directory):
+            record, _ = directory.inspect_directory(self.repo_dir, self.root, TARGET, save=True)
+        self.assertEqual((record['reasons'], record['tree_digest']), (['receipt_unavailable'], None))
+        self.assertFalse(self.saved.exists())

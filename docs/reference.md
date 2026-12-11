@@ -7,11 +7,11 @@ The full rules, settings, and limits. The overview is the [README](../README.md)
 Every commit the remote does not hold yet, each on its own:
 
 - the lines each commit adds, the names of the files it adds or renames, its message, and its author and committer;
-- the actual tag objects sent, including nested or renamed tags, their messages and taggers, and the names given to refs on the remote. A local tag left behind does not stop the push.
+- the actual tag objects sent, including nested or renamed tags, their messages and taggers, and the names given to refs on the remote. A new name for a tag object the receiver already advertises still gets a name check. Telonion skips the annotation only for an exact advertised object ID.
 
-A word that a later commit removed is still in the commit that added it, so it still stops the push. The hook asks the remote what it holds at push time (`git ls-remote`), so a remote that was deleted and made again empty is read as empty. If the remote cannot be asked, the hook reads the pushed history in full. Git replacement refs never substitute a different object for inspection.
+A word that a later commit removed is still in the commit that added it, so it still stops the push. The hook asks for the receiver's current refs (`git ls-remote`), so a remote that was deleted and made again empty is read as empty. Only a listing that Git attributes to the negotiated push endpoint can narrow the inspection. If the listing is unavailable or its source is uncertain, Telonion reads the pushed history in full. Git replacement refs never substitute a different object for inspection.
 
-An embedded carriage return does not end an added Git line. Telonion reads the complete stored commit message by its byte count, in its declared encoding or UTF-8. Author and committer identities are checked for both private words and credentials. An embedded merge tag is checked with its containing commit, including its message and credit lines. A short object read stops the check.
+Git can omit the patch for a renamed and edited file. When the new version is text, Telonion compares both blobs and checks its added lines at the new path. An embedded carriage return does not end an added Git line. Telonion reads the complete stored commit message by its byte count, in its declared encoding or UTF-8. Author and committer identities are checked for both private words and credentials. An embedded merge tag is checked with its containing commit, including its message and credit lines. A short object read stops the check.
 
 Before a commit, the pre-commit hook checks the staged additions (`git commit -a` and `git commit <file>` included), names of added or renamed files, author, and committer. The commit-msg hook reads the whole message draft, including comment lines and text below Git's scissors line. Git does not tell the hook which cleanup options the caller selected. A line that Git would later remove can stop the commit. The push check reads the stored message.
 
@@ -21,13 +21,15 @@ Before a commit, the pre-commit hook checks the staged additions (`git commit -a
 
 `check --live --remote release main:refs/heads/stable refs/tags/v1` previews that remote and those refspecs. `--follow-tags` includes the tags Git selects; Git's `push.followTags` setting also applies. With no arguments, Git chooses its usual push remote and refs. With refspecs and no `--remote`, the preview uses `origin`.
 
-`telonion check [TIP]` is an offline estimate against the last fetch from `--remote` (default `origin`). `check --all [TIP]` reads all history reachable from that tip. Both include local tags that might follow the commits. Neither grants destination or file approval. `check --staged` reads the index; `-m MESSAGE` or `-F FILE` adds a message to that check.
+`telonion check [TIP]` is an offline estimate against the last fetch from `--remote` (default `origin`). `check --all [TIP]` reads all history reachable from that tip. Both include local tags that might follow the commits. An estimate cannot fetch missing objects from a partial clone: if a required object is unavailable, the check is incomplete. Neither estimate grants destination or file approval. `check --staged` reads the index; `-m MESSAGE` or `-F FILE` adds a message to that check.
 
 ## Repository window and Local Models Hub
 
 `telonion gui -C REPO` opens a read-only **Blocked** and **Permitted** view at `http://127.0.0.1:31337/`. `--no-open` prints the address. `--port PORT` selects another port; `--port 0` asks for a free one.
 
-Reloading reads the configured content rules, exceptions, and destination approvals. Private-word patterns, word-list exceptions, exact directory exceptions, and hash-bound approvals appear as counts. Allowed code paths and remote names are masked. A changed, missing, or withdrawn endpoint appears under **Blocked**. An unreadable policy shows **Policy unavailable**. A permission applies only to its own rule. The page does not inspect a proposed push, show past decisions, or contact a remote; use `telonion check` for an inspection. One-push environment overrides apply to the push that receives them.
+Reloading reads the configured content rules, exceptions, and destination approvals. Private-word patterns, word-list exceptions, exact directory exceptions, and hash-bound approvals appear as counts. Allowed code paths and remote names are masked. A changed, missing, or withdrawn endpoint appears under **Blocked**. An approved release endpoint still requires blocking private-word patterns; the page shows that hold separately from approval. A permission applies only to its own rule. The page does not inspect a proposed push, show past decisions, or contact a remote; use `telonion check` for an inspection. One-push environment overrides apply to the push that receives them.
+
+The window stays bound to the worktree and Git directories it opened. If the checkout disappears, another repository replaces it, or its policy becomes unreadable, the page shows **Policy unavailable** and the native viewer receives no terms.
 
 On macOS, **Reveal terms** appears when the lists contain private-word patterns or `allow:` exceptions. After Touch ID or the Mac account password, Telonion brings its read-only window forward. If the browser keeps keyboard focus, select the Telonion window. Only the focused window shows terms from the current main, repository, and included lists. Recognized credentials and endpoint addresses stay masked. `publish-exact:` values and file approvals stay count-only. Switching away from the displayed terms, locking the Mac, or reaching 60 seconds after authentication closes the window.
 
@@ -48,7 +50,9 @@ The version 1 manifest is `extensions/telonion.json` in the hub’s state folder
 | `telonion approve --at REV release docs/guide.pdf` | Approve the version in a particular outgoing commit. `--remove` withdraws that file approval. |
 | `telonion status` | Show the rules, including a remote whose endpoint has changed. |
 
-Use `-C DIR` to select a repository. A destination needs a remote name made of letters, digits, dots, underscores, or hyphens, starting with a letter or digit, and one push URL. Give separate endpoints separate names. An address pushed directly is not a named approval. Telonion binds Git's effective push URL, including push URL rewrites. Local paths bind to their resolved location. Approval identifies a configured endpoint; it does not establish the server's ownership or visibility.
+Use `-C DIR` to select a repository. An explicit checkout supplies its own index, objects, policy, and receipt store, even when a different repository's Git operation started the command. Git's own commit hooks still read the index Git prepared for that commit.
+
+A destination needs a remote name made of letters, digits, dots, underscores, or hyphens, starting with a letter or digit, and one push URL. Give separate endpoints separate names. An address pushed directly is not a named approval. Telonion binds Git's effective push URL, including push URL rewrites. Local paths bind to their resolved location. Approval identifies a configured endpoint; it does not establish the server's ownership or visibility.
 
 File approvals bind the remote name, endpoint, repository-relative path, and full Git blob ID. A rename, a new version, or a change of destination needs its own approval. Every outgoing version counts, even if a later commit deletes it. Approval cannot clear a readable content finding. The bindings live in the repository's Git config (`telonion.destination` and `telonion.approvedFile`), shared by its worktrees. Endpoint and file identities are stored as hashes. Repositories without destination rules keep their existing endpoint policy.
 
@@ -56,7 +60,7 @@ File approvals bind the remote name, endpoint, repository-relative path, and ful
 
 `check -C REPO --directory STAGE --destination TARGET --json` reads the directory the publisher has prepared. `STAGE` is relative to the caller's working directory, independent of `-C`. It can be outside the source repository. Every regular file and directory under it counts, including dotfiles, ignored files, and empty directories. Git's index, history, hooks, and remotes are not involved.
 
-`REPO` supplies the [word lists](#the-word-list), `allowCode` rules, and repository-local approvals.
+`REPO` supplies the [word lists](#the-word-list), `allowCode` rules, and repository-local approvals. Telonion reads the effective settings together and checks the config and word-list files for changes during policy loading. A detected change returns `policy_unavailable` with no tree digest.
 
 Build `TARGET` from the **actual upload settings**: `cloudflare-pages/ACCOUNT/PROJECT/ENVIRONMENT/BRANCH`. Use the 32-hex-digit account ID, the lowercase project slug, `production` or `preview`, and the exact branch for either environment. Uppercase and lowercase hex identify the same account. Preserve the branch spelling, including capitals and slashes; use printable non-space characters and no empty, `.` or `..` path segments. The string is not a URL. Changing any field identifies a different destination. Telonion makes no request to Cloudflare.
 
@@ -68,13 +72,13 @@ telonion check -C "$repo" --directory "$stage" --destination "$target" --json
 ```
 
 - **Destination approval is required**, even for a text-only or empty stage. Register each site separately. `destination --remove --publish TARGET` withdraws approval. These approvals have no effect on Git pushes.
-- **File approval** binds the destination ID, full stage-relative path, and SHA-256 of the file bytes, without Git filters or line-ending conversion. Supply the path as it appears in the tree, with `/` separators and no empty, `.` or `..` segments. `approve --remove` with the same arguments withdraws that version. Removing a destination holds all its files; re-registering the same target retains its earlier file approvals. Only hashes are stored, in `telonion.publishDestination` and `telonion.publishFile` in the repository's local Git config.
+- **File approval** binds the destination ID, full stage-relative path, and SHA-256 of the file bytes, without Git filters or line-ending conversion. Supply the path as it appears in the tree, with `/` separators and no empty, `.` or `..` segments. `approve --remove` withdraws that version even while the destination is disabled. The command says if those bytes had no approval. Other versions keep their approvals. Removing a destination holds all its files; re-registering the same target retains its earlier file approvals. Only hashes are stored, in `telonion.publishDestination` and `telonion.publishFile` in the repository's local Git config.
 - **Content checks** cover relative names, UTF-8 text line by line, key filenames, and the usual host/install code filenames. Invalid UTF-8, non-text control bytes, and common document, archive, and media filenames require binary approval. Invalid bytes and non-text controls separate readable spans. Telonion checks each span at its original line number. Only an intact text line can use `publish-exact:`. Binary approval does not clear a private path, a credential, or a text finding. Telonion does not decode images or unpack documents.
 - **Entry types:** regular files and directories only. A symbolic link (including at the stage root), FIFO, device, or socket makes the inspection incomplete. Directory mode needs filesystem support for descriptor-relative opens without following links.
 
 ### Result for the publisher
 
-`--json` writes one JSON object and no findings to stdout. Without it, a person gets a summary and masked locations. `--receipt` also saves the JSON object, mode `0600`, under the source repository's common Git directory in `info/telonion-receipts/`. No record is saved by default. Keep receipt files and redirected stdout outside the stage.
+`--json` writes one JSON object and no findings to stdout. Without it, a person gets a summary and masked locations. `--receipt` also saves the JSON object, mode `0600`, under the source repository's common Git directory in `info/telonion-receipts/`. A linked receipt store or a store that overlaps the inspected stage returns `receipt_unavailable`. No record is saved by default. Keep redirected stdout outside the stage.
 
 | Exit | `decision` | `tree_digest` | Meaning |
 |---|---|---|---|
@@ -104,7 +108,7 @@ Telonion: the push to release is stopped
 
 `telonion check --live --receipt` saves the decision for one preview. Setting `TELONION_RECEIPT=1` saves receipts for both `telonion check --live` and `git push`. Directory checks require the `--receipt` flag to save a receipt.
 
-Each Git receipt is a separate JSON file (mode `0600`) in the common Git directory's `info/telonion-receipts/`. It records the time, source, masked remote label, policy, decision, reason categories, and counts. It contains no excerpts, file names, URLs, or list values. A receipt describes Telonion's local decision, not delivery. No receipt is kept by default.
+Each Git receipt is a separate JSON file (mode `0600`) in the common Git directory's `info/telonion-receipts/`. A linked receipt store stops the requested write. The receipt records the time, source, masked remote label, policy, decision, reason categories, and counts. It contains no excerpts, file names, URLs, or list values. A receipt describes Telonion's local decision, not delivery. No receipt is kept by default.
 
 ## What stops a push
 
@@ -119,7 +123,7 @@ Each Git receipt is a separate JSON file (mode `0600`) in the common Git directo
 
 A private word, a credential, or a file that holds keys by its name stops a commit. Its message is also read for a credit line when `telonion.holdCredits` is true. A new file that runs code waits for the push.
 
-Telonion masks findings and private names in its diagnostics, omits addresses, and gives a short reason for Git failures. Its output is separate from Git's and from a repository's own hooks. A finding identifies its place:
+Telonion masks paths, tag names, and remote labels before adding them to diagnostics. A field with a private-key boundary and findings inside an observed key block show only `[credential]` in place of the excerpt. Other findings keep their masked context. Telonion omits addresses and gives a short reason for Git failures; Git and repository hooks have their own output. A finding identifies its place:
 
 ```
 private word: 3441baa notes/plan.md:4: the [private] notes
@@ -152,17 +156,17 @@ For a prepared directory, a repository's own list or a file it includes can cont
 
 The standard Git LFS pre-push hook uploads objects to a separate service. Telonion recognizes its `git lfs pre-push` invocation as a transfer hook; identify other upload hooks with `git config --local telonion.transferHook true`. Without destination rules, a transfer hook runs only after the Git inspection passes. With destination rules, a recognized transfer hook or an outgoing LFS pointer holds the push: Git endpoint approval cannot authorize that separate transfer. Approving a pointer as a file cannot release it. Custom hooks are trusted local programs; Telonion does not sandbox them.
 
-`telonion status` checks the wrapper text, execute permission, Python executable, and readable launcher. A 0.4 wrapper still calls the current inspector. `install --update` refreshes it and updates commit hooks only where installed. An executable hook retained or adopted by installation is recorded under `telonion.requiredHook` in local Git config. Its absence or loss of execute permission stops its operation; the live preview checks for it without running it. Installation preserves the original hook until the replacement is ready. `uninstall` restores the repository's hooks. `install` leaves `core.hooksPath` alone.
+`telonion status` checks the wrapper text, execute permission, Python executable, and readable launcher. A 0.4 wrapper still calls the current inspector. `install --update` refreshes it and updates commit hooks only where installed. An executable hook retained or adopted by installation is recorded under `telonion.requiredHook` in local Git config. Its absence or loss of execute permission stops its operation; the live preview checks for it without running it. Installation preserves the original hook until the replacement is ready. `uninstall` restores the repository's hooks. If restoration is interrupted, either `install` or `uninstall` can resume it after verifying the original hook. Both commands leave the hooks and the selected pin in place when `core.hooksPath` is set.
 
 `install --pin` copies the command and its runtime files to `~/.local/share/telonion/releases/` and records their digest in the repository's `telonion.hookRelease`. The wrapper verifies that copy before running its launcher; the live preview uses the same copy. Missing or changed files stop inspection. Run `install --pin --update` from a tested version to select it without adding commit hooks. An install without `--pin` retains the selected version.
 
 `status --strict` exits `1` when any selected path is not a repository, selected word policy cannot be read, the pre-push hook is not in place, commit hooks are not in place while commit checking is enabled, or an approved endpoint has changed or is unavailable. `telonion.checkCommits false` makes the commit hooks optional. No private word list is required for credential-only operation. Without `--strict`, `status` remains a report; an operational error still exits `2`.
 
-`status --release REMOTE` checks readiness for a release push: the named endpoint must be approved in release mode, private-word patterns available, the push wrapper current, any pin verified, and enrolled chained hooks executable. Add `--strict` to require commit hooks as well when commit checking is enabled. A health failure exits `1`; unreadable Git settings or malformed approval records are operational errors (exit `2`).
+`status --release REMOTE` checks readiness for a release push: the named endpoint must be approved in release mode, private-word patterns available, the push wrapper current, any pin verified, and enrolled chained hooks executable. A recognized separate upload hook makes the release unready even for a text-only push. Add `--strict` to require commit hooks as well when commit checking is enabled. A health failure exits `1`; unreadable Git settings or malformed approval records are operational errors (exit `2`).
 
 A repository that holds private words on purpose, and is never made public, can turn the commit check off: `git config telonion.checkCommits false`. Its pushes are still read.
 
-`telonion template` puts the hooks in git's template, so every repository made with `git init` or `git clone` from then on has them. When git has no template folder set, Telonion makes its own from git's default template (`~/.config/telonion/template`) and sets `init.templateDir`. `telonion template --off` takes the hooks out again. `telonion template --update` brings the hooks there up to date and adds no commit check.
+`telonion template` puts the hooks in git's template, so every repository made with `git init` or `git clone` from then on has them. When git has no template folder set, Telonion prepares `~/.config/telonion/template` from Git's default template and sets `init.templateDir` after the hooks are ready. An existing hook from another tool in the target folder stops the setup. `telonion template --off` takes the hooks out again. `telonion template --update` brings the hooks there up to date and adds no commit check.
 
 ## The old name
 

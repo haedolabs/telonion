@@ -3,7 +3,7 @@ import os
 import re
 
 from . import fingerprint
-from .scan import GitError, config, git, lfs_pointers, repository_root
+from .scan import GitError, cleaner, config, endpoint_location, git, lfs_pointers, read_words
 
 _NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 _HASH = re.compile(r'[0-9a-f]{64}')
@@ -15,13 +15,7 @@ def label(name):
 
 def endpoint(repo, url, git_env=None):
     # Keep distinct transports, users, ports, queries, and paths distinct. Never render this input.
-    if not url or '\n' in url or '\r' in url:
-        raise GitError('the push endpoint could not be identified')
-    if ':' not in url.split('/')[0]:               # a local path, relative to Git's working directory
-        if not os.path.isabs(url):
-            url = os.path.join(repository_root(repo, git_env), url)
-        url = os.path.realpath(url)
-    return fingerprint(url)
+    return fingerprint(endpoint_location(repo, url, git_env))
 
 
 def destinations(repo, git_env=None):
@@ -89,8 +83,12 @@ def destination_states(repo, git_env=None):
     return states
 
 
+def destination_labels(states, clean):
+    return clean(', '.join(f'{clean(name)} ({mode})' for name, mode in states.items()))
+
+
 def describe_destinations(repo):
-    return ', '.join(f'{name} ({mode})' for name, mode in destination_states(repo).items())
+    return destination_labels(destination_states(repo), cleaner(read_words(repo)))
 
 
 def approved_files(repo, git_env=None):
@@ -131,7 +129,11 @@ def publish_key(target):
 
 
 def publish_approvals(repo, setting_name, env):
-    values = set(config(repo, setting_name, '--local', git_env=env))
+    return publish_hashes(config(repo, setting_name, '--local', git_env=env))
+
+
+def publish_hashes(entries):
+    values = set(entries)
     if not all(_HASH.fullmatch(v) for v in values):
         raise GitError('the publish approvals could not be read')
     return values
@@ -140,10 +142,12 @@ def publish_approvals(repo, setting_name, env):
 def set_publish_approval(repo, setting_name, identity, remove, env):
     current = publish_approvals(repo, setting_name, env)
     if remove:
-        if identity in current:
-            git(repo, 'config', '--local', '--fixed-value', '--unset-all', setting_name, identity, env=env)
+        if identity not in current:
+            return False
+        git(repo, 'config', '--local', '--fixed-value', '--unset-all', setting_name, identity, env=env)
     else:
         git(repo, 'config', '--local', '--fixed-value', '--replace-all', setting_name, identity, identity, env=env)
+    return True
 
 
 def set_publish_destination(repo, target, remove=False):

@@ -16,6 +16,7 @@ from .scan import (OBJECT_ID, OLD, GitError, ListError, advertised, cleaner, con
 HOOKS = ('pre-push', 'pre-commit', 'commit-msg')
 MARK = 'Telonion pre-push hook'
 CHAINED = 'pre-push.chained'                       # a repository's own pre-push hook, kept beside Telonion's
+TRANSFER_HOLD = 'the separate upload hook has no destination approval'
 LAUNCHER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'bin', 'telonion')
 PY = shutil.which('python3') or sys.executable or '/usr/bin/python3'   # the PATH's python3, a stable link, not a
                                                                        # versioned path that an upgrade removes
@@ -103,14 +104,15 @@ def _hits(r):
     return stops
 
 
-def _allow(repo):
+def _allow(repo, clean):
     own = own_words_path(repo)
-    return (f'  Text that may be public gets an `allow:` line in the word list ({short_path(words_path(repo))})'
-            + (f", or, for this repository alone, in its own ({short_path(own)})." if own else '.'))
+    return (f'  Text that may be public gets an `allow:` line in the word list ({short_path(words_path(repo), clean)})'
+            + (f", or, for this repository alone, in its own ({short_path(own, clean)})." if own else '.'))
 
 
 def _read_updates(repo, refs, remote, url, words, stops, notes):
     """The exact updates Git supplied. A failed remote listing broadens the scan to the full history."""
+    clean = cleaner(words)
     rewrite_ok = env('ALLOW_REWRITE') == '1' or setting(repo, 'allowRewrite', '--type=bool')[-1:] == ['true']
     tips, stop, names = [], [], []
     for line in refs.split('\n'):
@@ -123,25 +125,28 @@ def _read_updates(repo, refs, remote, url, words, stops, notes):
         zero = '0' * len(lsha)
         if lsha == zero:
             if rref.startswith('refs/heads/') and not rewrite_ok:
-                stops.append(('rewrite', f'the push deletes {rref} on {remote}'))
+                stops.append(('rewrite', f'the push deletes {clean(rref)} on {remote}'))
             continue
         if rsha != zero:
             stop.append(rsha)
             if not rewrite_ok and not present(repo, [rsha]):
-                stops.append(('rewrite', f'{remote} holds {rsha[:7]} on {rref}, which this checkout does not have: '
+                stops.append(('rewrite', f'{remote} holds {rsha[:7]} on {clean(rref)}, which this checkout does not have: '
                                          f'fetch and look at it first'))
             elif not rewrite_ok and rref.startswith('refs/heads/') and not _ancestor(repo, rsha, lsha):
-                stops.append(('rewrite', f'the push rewrites {rref} on {remote} (a force push)'))
+                stops.append(('rewrite', f'the push rewrites {clean(rref)} on {remote} (a force push)'))
         tips.append(lsha)
         names.append(rref)
+    advertised_objects = []
     if tips:
         try:
-            stop += advertised(repo, url)
+            advertised_objects = advertised(repo, url)
+            stop += advertised_objects
         except GitError:
             stop = []
             notes.append('could not list the remote refs; the full outgoing history was read')
     reading = read_push(repo, tips, stop, words, setting(repo, 'allowCode', both=True), tag_refs=(), ref_names=names,
-                        credit_check=credits.in_message if credits.on(repo) else None)
+                        credit_check=credits.in_message if credits.on(repo) else None,
+                        advertised_objects=advertised_objects)
     reading['ref_updates'] = len(refs.splitlines())
     return reading
 
@@ -199,7 +204,7 @@ def _push_lines(repo, remote, r, words, stops, notes):
         lines.append('  A hit stays in the commit that added it, and a later commit does not remove it: amend, squash, '
                      'or rebase that commit before it leaves.')
     if 'private' in kinds:
-        lines.append(_allow(repo))
+        lines.append(_allow(repo, cleaner(words)))
     if 'credential' in kinds:
         lines.append('  A credential that was ever pushed anywhere is revoked, not only removed.')
     if 'code' in kinds:
@@ -238,7 +243,7 @@ def inspect_push(argv, refs, repo, first=None, preview=False):
             if len(argv) != 2:
                 raise GitError('Git did not identify the push destination')
             name, url = argv
-            remote = label(name) if name != url else 'the destination'
+            remote = cleaner(words)(label(name) if name != url else 'the destination')
             key = endpoint(repo, url)
             mode, bound = rules.get(name, (None, None))
             if rules and (mode in (None, 'removed') or bound != key or named_endpoint(repo, name) != key):
@@ -255,7 +260,7 @@ def inspect_push(argv, refs, repo, first=None, preview=False):
                 stops += _hits(r)
                 _check_files(r, name, key, mode, approvals, stops, notes)
                 if mode and transfer:
-                    stops.append(('transfer', 'the separate upload hook has no destination approval'))
+                    stops.append(('transfer', TRANSFER_HOLD))
         if not stops and not preview and deferred:
             own = run_first(first, argv, refs, required=required)
             if own:
@@ -268,7 +273,7 @@ def inspect_push(argv, refs, repo, first=None, preview=False):
     code = code or int(bool(stops))
     clean = cleaner(words)
     lines = [clean(line) for line in _push_lines(repo, remote, r, words, stops, notes)]
-    record = inspection_record('preview' if preview else 'hook', clean(remote), code, {k for k, _ in stops}, r,
+    record = inspection_record('preview' if preview else 'hook', remote, code, {k for k, _ in stops}, r,
                                policy, words is not None)
     return code, lines, record
 
@@ -337,7 +342,7 @@ def commit_hook(name, argv, repo=None, first=None):
         lines.append('  Nothing was committed: take it out of ' + ('what is staged' if name == 'pre-commit' else
                                                                    'the message') + ', then commit again.')
     if 'private' in kinds:
-        lines.append(_allow(repo))
+        lines.append(_allow(repo, clean))
         lines.append('  A repository that holds private words on purpose, and is never made public: '
                      'git config telonion.checkCommits false (its pushes are still read).')
     if 'credential' in kinds:
@@ -391,6 +396,7 @@ def _read(path):
 
 
 _NEEDS_UPDATE = ('out of date', 'not executable', 'command unavailable')
+_RESTORE_SUFFIX = '.telonion-restoring'
 
 
 def _command_available(launcher=None):
@@ -500,6 +506,47 @@ def move_old_names(repo):
     return moved
 
 
+def _same_entry(first, second):
+    try:
+        return os.path.samestat(os.lstat(first), os.lstat(second))
+    except FileNotFoundError:
+        return False
+
+
+def _finish_restoration(repo, name, hook, required):
+    path = hook['path']
+    chain, saved = path + '.chained', path + _RESTORE_SUFFIX
+    if not _executable(saved):
+        raise GitError('the saved repository hook is not executable')
+    if hook['chained']:
+        if not required or hook['hook'] not in ('in place', *_NEEDS_UPDATE) or not _same_entry(saved, chain):
+            raise GitError('the interrupted hook restoration could not be verified')
+        os.replace(chain, path)
+    elif not _same_entry(saved, path):
+        raise GitError('the interrupted hook restoration could not be verified')
+    if required:
+        git(repo, 'config', '--local', '--fixed-value', '--unset-all', 'telonion.requiredHook', name)
+    os.unlink(saved)
+
+
+def _resume_restorations(repo, s):
+    pending = [(n, h) for n, h in s['hooks'].items() if os.path.lexists(h['path'] + _RESTORE_SUFFIX)]
+    if not pending:
+        return s
+    required = required_hooks(repo)
+    for name, hook in pending:
+        _finish_restoration(repo, name, hook, name in required)
+    return state(repo)
+
+
+def _management_cleaner(repo, *, require_repo=False):
+    """Installation can repair an unconfigured repository; an unreadable policy withholds its locations."""
+    try:
+        return cleaner(read_words(repo, require_repo=require_repo))
+    except (GitError, OSError, UnicodeError):
+        return lambda path: '[path]'
+
+
 def install(repo, update=False, pin=False):
     """Telonion's hooks written into `repo`: pre-push, pre-commit, and commit-msg. A hook of one of those names that
     the repository has of its own is kept beside Telonion's as <name>.chained. Nothing is
@@ -507,21 +554,23 @@ def install(repo, update=False, pin=False):
     was with a different one chained beside it. With `update`, the pre-push hook is put in place and the commit hooks
     only where Telonion's (or Push Gate's) already are: no commit check is added. -> (done, words)."""
     s = state(repo)
+    clean = _management_cleaner(repo, require_repo=s['path'] is not None)
     if s['path'] is None:
-        return False, f'{repo} is not a git repository'
+        return False, f'{clean(os.fspath(repo))} is not a git repository'
     if not _command_available():
         return False, 'the hook command is unavailable: restore Python and the Telonion launcher first'
-    if s['hooks_path']:
-        return False, (f'core.hooksPath is set ({s["hooks_path"]}): git runs hooks from there for every repository that '
-                       f'uses it, so nothing was written. A pre-push, pre-commit, or commit-msg hook there can run: '
-                       f'{shlex.quote(PY)} {shlex.quote(LAUNCHER)} hook --as <its name> -- "$@"')
+    if s['hooks_path'] is not None:
+        return False, (f'core.hooksPath is set ({clean(s["hooks_path"])}): git runs hooks from there for every '
+                       'repository that uses it. A pre-push, pre-commit, or commit-msg hook there can run: '
+                       f'{shlex.quote(clean(PY))} {shlex.quote(clean(LAUNCHER))} hook --as <its name> -- "$@"')
+    s = _resume_restorations(repo, s)
     for n, h in s['hooks'].items():
         if h['chain_missing']:
             return False, f'restore the required {n}.chained hook and its execute permission first'
         if h['hook'] == "another tool's" and h['chained'] and _read(h['path'] + '.chained') != _read(h['path']):
-            return False, (f"another tool's {n} hook is at {h['path']}, and the {n}.chained beside it is a different "
-                           f'one: look at both, keep the one this repository needs as {n}.chained, then run telonion '
-                           f'install again')
+            return False, (f"another tool's {n} hook is at {clean(h['path'])}, and the {n}.chained beside it is a "
+                           f'different one: look at both, keep the one this repository needs as {n}.chained, then '
+                           'run telonion install again')
     release = runtime.pin() if pin else s['release']
     if release and not runtime.verified(release):
         return False, 'the pinned hook installation does not match its digest'
@@ -540,7 +589,7 @@ def install(repo, update=False, pin=False):
             continue
         _write_hook(h['path'], n, release)
         written.append(n)
-    folder = short_path(os.path.dirname(s['path']))
+    folder = short_path(os.path.dirname(s['path']), clean)
     present = [n for n in HOOKS if n in written or s['hooks'][n]['hook'] == 'in place']
     if written:
         words = (f'{_hooks(written)} written ({folder}): every push and every commit from here is read first'
@@ -570,8 +619,12 @@ def uninstall(repo):
     hook is left. -> (done, words): not done when another tool's hook stands where Telonion's was and the
     repository's own is still chained beside it, for a person to sort out."""
     s = state(repo)
+    clean = _management_cleaner(repo, require_repo=s['path'] is not None)
     if s['path'] is None:
-        return False, f'{repo} is not a git repository'
+        return False, f'{clean(os.fspath(repo))} is not a git repository'
+    if s['hooks_path'] is not None:
+        return False, 'core.hooksPath is set: the hooks and repository settings were left in place'
+    s = _resume_restorations(repo, s)
     out, back = [], []
     if any(h['chain_missing'] for h in s['hooks'].values()):
         return False, 'restore the required chained hook before uninstalling'
@@ -579,18 +632,22 @@ def uninstall(repo):
     for n, h in s['hooks'].items():
         if h['hook'] in ('in place', *_NEEDS_UPDATE):
             if h['chained']:
-                os.replace(h['path'] + '.chained', h['path'])
+                chain = h['path'] + '.chained'
+                if n in required:
+                    # Keep the original inode identifiable until Git has retired its requirement.
+                    os.link(chain, h['path'] + _RESTORE_SUFFIX, follow_symlinks=False)
+                    _finish_restoration(repo, n, h, required=True)
+                else:
+                    os.replace(chain, h['path'])
                 back.append(n)
             else:
                 os.remove(h['path'])
             out.append(n)
-            if n in required:
-                git(repo, 'config', '--local', '--fixed-value', '--unset-all', 'telonion.requiredHook', n)
     left = [n for n, h in s['hooks'].items() if h['hook'] == "another tool's"]
     stuck = [n for n in left if s['hooks'][n]['chained']]
     if s['release'] and not stuck:
         git(repo, 'config', '--local', '--unset-all', 'telonion.hookRelease')
-    folder = short_path(os.path.dirname(s['path']))
+    folder = short_path(os.path.dirname(s['path']), clean)
     words = [f'{_hooks(out)} taken out ({folder})'] if out else []
     if back:
         words.append(f"this repository's own {listed(back)} {'hook' if len(back) == 1 else 'hooks'} put back in "
@@ -633,6 +690,17 @@ def _git_template():
     return d if r.returncode == 0 and os.path.isdir(d) else None
 
 
+def _template_hooks(folder):
+    hooks = {}
+    for name in HOOKS:
+        path = os.path.join(folder, 'hooks', name)
+        if os.path.lexists(path) and not os.path.isfile(path):
+            hooks[name] = "another tool's"
+        else:
+            hooks[name] = hook_kind(path, name)
+    return hooks
+
+
 def template_state():
     """Whether repositories made from now on get Telonion's hooks: git's template folder (init.templateDir, a global
     setting), or None, and each hook there (`hooks`: {name: 'in place', 'out of date', "another tool's", or
@@ -641,7 +709,7 @@ def template_state():
     if not d:
         return dict(dir=None, hook='none', hooks={n: 'none' for n in HOOKS})
     d = os.path.expanduser(d)
-    hooks = {n: hook_kind(os.path.join(d, 'hooks', n), n) for n in HOOKS}
+    hooks = _template_hooks(d)
     return dict(dir=d, hook=hooks['pre-push'], hooks=hooks)
 
 
@@ -652,15 +720,22 @@ def template_on(update=False):
     pre-push hook is put in place and the commit hooks only where Telonion's (or Push Gate's) already are.
     -> (done, words)."""
     t = template_state()
+    clean = _management_cleaner('.')
     if not _command_available():
         return False, 'the hook command is unavailable: restore Python and the Telonion launcher first'
-    other = [n for n, k in t['hooks'].items() if k == "another tool's"]
+    d = t['dir'] or own_template()
+    hooks = t['hooks']
+    if t['dir'] is None:
+        default = _git_template()
+        if default and not os.path.lexists(d):
+            shutil.copytree(default, d, symlinks=True)
+        hooks = _template_hooks(d)
+    other = [n for n, k in hooks.items() if k == "another tool's"]
     if other:
-        return False, (f"git's template ({short_path(t['dir'])}) has another tool's {listed(other)} "
-                       f"{'hook' if len(other) == 1 else 'hooks'}: nothing was written")
-    d = t['dir']
+        return False, (f"git's template ({short_path(d, clean)}) has another tool's {listed(other)} "
+                       f"{'hook' if len(other) == 1 else 'hooks'}: its hooks were left in place")
     moved = False
-    if d and _same(d, old_template()) and not os.path.lexists(own_template()):
+    if t['dir'] and _same(d, old_template()) and not os.path.lexists(own_template()):
         new = own_template()                       # Push Gate's own folder, moved to Telonion's name
         os.makedirs(os.path.dirname(new), exist_ok=True)
         os.rename(d, new)
@@ -670,20 +745,16 @@ def template_on(update=False):
             os.rename(new, d)
             return False, 'could not set init.templateDir'
         d, moved = new, True
-    if d is None:
-        d = own_template()
-        default = _git_template()
-        if default and not os.path.exists(d):
-            shutil.copytree(default, d, symlinks=True)
+    for n, k in hooks.items():
+        if k != 'in place' and not (update and n != 'pre-push' and k not in _NEEDS_UPDATE):
+            _write_hook(os.path.join(d, 'hooks', n), n)
+    if t['dir'] is None:
         r = subprocess.run(['git', 'config', '--global', 'init.templateDir', d], capture_output=True, text=True,
                            stdin=subprocess.DEVNULL)
         if r.returncode:
             return False, 'could not set init.templateDir'
-    for n, k in t['hooks'].items():
-        if k != 'in place' and not (update and n != 'pre-push' and k not in _NEEDS_UPDATE):
-            _write_hook(os.path.join(d, 'hooks', n), n)
-    return True, (f"repositories made or cloned from now on get the hooks from git's template ({short_path(d)})"
-                  + (f' (moved from {short_path(old_template())})' if moved else ''))
+    return True, (f"repositories made or cloned from now on get the hooks from git's template ({short_path(d, clean)})"
+                  + (f' (moved from {short_path(old_template(), clean)})' if moved else ''))
 
 
 def template_off():
@@ -702,4 +773,5 @@ def template_off():
         if r.returncode:
             return False, "the hooks were taken out of git's template, but init.templateDir could not be unset"
         return True, "the hooks taken out of git's template, and git uses its default template again"
-    return True, f"the hooks taken out of git's template ({short_path(t['dir'])})"
+    folder = short_path(t['dir'], _management_cleaner('.'))
+    return True, f"the hooks taken out of git's template ({folder})"

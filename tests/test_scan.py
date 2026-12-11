@@ -264,6 +264,61 @@ class NextCommit(Box):
         self.git(self.r, 'mv', 'plain.md', 'project-x.md')
         self.assertEqual(self.read()['private'], [('new file', '[private].md')])
 
+    def test_edited_renames_report_only_added_destination_lines(self):
+        original = ''.join(f'Map sheet {n}\n' for n in range(12))
+        legend = ''.join(f'Legend entry {n}\n' for n in range(12))
+        base = self.commit(self.r, {'.gitattributes': '*.drawing -diff\n', 'map.drawing': original,
+                                    'symbols.txt': legend})
+        self.git(self.r, 'mv', 'map.drawing', 'map notes.txt')
+        self.git(self.r, 'mv', 'symbols.txt', 'legend.txt')
+        self.stage(self.r, {'map notes.txt': original + 'North arrow\n', 'legend.txt': legend + 'Scale bar\n'})
+
+        self.words('North arrow\nScale bar\nMap sheet\nLegend entry\n')
+        staged = self.read()
+        self.git(self.r, 'commit', '-qm', 'Map notes')
+        tip = self.head(self.r)
+        pushed = read_push(self.r, [tip], [base], read_words(self.r))
+        for result, prefix in ((staged, ''), (pushed, tip[:7] + ' ')):
+            with self.subTest(prefix=prefix):
+                self.assertEqual((result['lines'], result['files']), (2, 2))
+                self.assertEqual(sorted(result['private']), [(prefix + 'legend.txt:13', '[private]'),
+                                                            (prefix + 'map notes.txt:13', '[private]')])
+        self.assertEqual(pushed['opaque'], [])
+
+    def test_edited_rename_into_a_binary_path_keeps_its_file_approval(self):
+        original = ''.join(f'Map sheet {n}\n' for n in range(12))
+        base = self.commit(self.r, {'.gitattributes': '*.drawing -diff\n', 'map.txt': original, 'key': 'East\n'})
+        self.git(self.r, 'mv', 'map.txt', 'map.drawing')
+        self.git(self.r, 'mv', 'key', 'legend')
+        self.stage(self.r, {'map.drawing': original + 'North arrow\n'})
+        self.words('North arrow\n')
+        staged = self.read()
+        self.git(self.r, 'commit', '-qm', 'Map drawing')
+        tip = self.head(self.r)
+        pushed = read_push(self.r, [tip], [base], read_words(self.r))
+        for result, prefix in ((staged, ''), (pushed, tip[:7] + ' ')):
+            with self.subTest(prefix=prefix):
+                self.assertEqual((result['lines'], result['files']), (0, 2))
+                self.assertEqual(result['private'], [(prefix + 'map.drawing:13', '[private]')])
+        self.assertEqual([(path, sha, kind) for path, _, sha, kind in pushed['opaque']], [('map.drawing', tip, 'file')])
+
+    def test_edited_merge_rename_compares_each_parent_blob(self):
+        lines = [f'Map sheet {n}\n' for n in range(15)]
+        self.commit(self.r, {'.gitattributes': '*.drawing -diff\n', 'map.drawing': ''.join(lines)})
+        self.git(self.r, 'checkout', '-qb', 'side')
+        side = self.commit(self.r, {'map.drawing': ''.join(['North border\n'] + lines[1:])})
+        self.git(self.r, 'checkout', '-q', 'main')
+        main = self.commit(self.r, {'map.drawing': ''.join(lines[:-1] + ['South border\n'])})
+        self.git(self.r, 'merge', '--no-ff', '--no-commit', 'side')
+        self.git(self.r, 'mv', 'map.drawing', 'map.txt')
+        self.git(self.r, 'commit', '-qm', 'Map borders')
+        tip = self.head(self.r)
+        self.words('North border\nSouth border\n')
+        result = read_push(self.r, [tip], [main, side], read_words(self.r))
+        self.assertEqual((result['lines'], result['files'], result['opaque']), (2, 1, []))
+        self.assertEqual(sorted(result['private']), [(tip[:7] + ' map.txt:1', '[private]'),
+                                                     (tip[:7] + ' map.txt:15', '[private]')])
+
     def test_credentials_and_files_that_hold_keys(self):
         self.stage(self.r, {'conf.py': f'TOKEN = "{TOKEN}"\n', '.env': 'x\n'})
         hits = self.read()['credentials']

@@ -226,6 +226,24 @@ class Inspection(Box):
         for text in ('unique context', 'quokka', TOKEN, self.origin, 'notes.txt'):
             self.assertNotIn(text, saved.read_text())
 
+    def test_a_preview_receipt_stays_in_the_common_git_directory(self):
+        from telonion import receipts
+
+        folder = Path(self.box, 'other-records')
+        folder.mkdir()
+        store = Path(self.r, '.git', 'info', 'telonion-receipts')
+        with patch.object(receipts, '_directory_descriptors', return_value=False):
+            receipts.save_receipt(self.r, {'decision': 'passed'})
+            record, = store.iterdir()
+            self.assertEqual(json.loads(record.read_text()), {'decision': 'passed'})
+            record.unlink()
+            store.rmdir()
+            store.symlink_to(folder, target_is_directory=True)
+            with self.assertRaises(OSError):
+                receipts.save_receipt(self.r, {'decision': 'passed'})
+        self.assertEqual(self.live('main', receipt=True).returncode, 2)
+        self.assertEqual(list(folder.iterdir()), [])
+
     def test_status_and_management_diagnostics_mask_selected_words(self):
         self.git(self.r, 'remote', 'rename', 'origin', 'quokka')
         for args in (('status',), ('destination', 'quokka'), ('status',), ('unknown-quokka',)):
@@ -362,3 +380,19 @@ class Inspection(Box):
             self.assertNotEqual(p.returncode, 0)
             self.assertIn('tag inner', p.stdout + p.stderr)
             self.assertNotIn('quokka', p.stdout + p.stderr)
+
+    def test_tag_aliases_exclude_only_exact_advertised_annotations(self):
+        self.git(self.r, 'tag', '-a', 'inner', '-m', 'quokka field guide')
+        self.git(self.r, 'tag', '-a', 'outer', 'inner', '-m', 'quokka index')
+        inner = self.head(self.r, 'refs/tags/inner')
+        outer = self.head(self.r, 'refs/tags/outer')
+        refs = f'refs/tags/outer {outer} refs/tags/quokka-alias {ZERO}\n'
+        for advertised, annotations in (([self.base], ['tag outer', 'tag inner']),
+                                        ([self.base, inner], ['tag outer']),
+                                        ([self.base, outer], ['tag inner']),
+                                        ([self.base, inner, outer], [])):
+            with self.subTest(annotations=annotations), patch.object(hook, 'advertised', return_value=advertised):
+                result = hook._read_updates(self.r, refs, 'origin', self.origin, read_words(self.r), [], [])
+                self.assertEqual([place for place, _ in result['private']], annotations + ['ref on the remote'])
+        offline = read_push(self.r, [outer], [outer, inner], read_words(self.r))
+        self.assertEqual([place for place, _ in offline['private']], ['tag outer', 'tag inner'])

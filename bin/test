@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -54,7 +55,11 @@ def main():
         if estimate:
             print(estimate, flush=True)
         began = time.monotonic()
-        result = subprocess.run([executable, "-B", "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT)
+        with tempfile.TemporaryDirectory(prefix="telonion-test-bin-") as commands:
+            # Installed hooks select python3 from PATH, independently of the unittest process.
+            (Path(commands) / "python3").symlink_to(os.path.abspath(executable))
+            env = dict(os.environ, PATH=commands + os.pathsep + os.environ.get("PATH", os.defpath))
+            result = subprocess.run([executable, "-B", "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT, env=env)
         hub_step(step, "--took", f"{time.monotonic() - began:.2f}", "--exit", str(result.returncode))
         print(f"{step}: {'passed' if result.returncode == 0 else 'FAILED'}", flush=True)
         passed = passed and result.returncode == 0

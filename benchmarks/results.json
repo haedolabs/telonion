@@ -1,0 +1,113 @@
+{
+  "after_python": "3.12.16",
+  "before_python": "3.12.16",
+  "decision_and_count_consistency": true,
+  "results": [
+    {
+      "after_peak_memory": 10637,
+      "after_seconds": 0.00011079199612140656,
+      "before_peak_memory": 10684,
+      "before_seconds": 0.0017637909622862935,
+      "bytes": 1024,
+      "consistent": true,
+      "scenario": "address",
+      "speedup": 15.919840999646945
+    },
+    {
+      "after_peak_memory": 153820,
+      "after_seconds": 0.0012201250065118074,
+      "before_peak_memory": 153820,
+      "before_seconds": 0.3170026669977233,
+      "bytes": 16384,
+      "consistent": true,
+      "scenario": "address",
+      "speedup": 259.81163020664275
+    },
+    {
+      "after_peak_memory": 21084,
+      "after_seconds": 0.00018637499306350946,
+      "before_peak_memory": 21084,
+      "before_seconds": 0.005575917079113424,
+      "bytes": 2048,
+      "consistent": true,
+      "scenario": "address",
+      "speedup": 29.9177319202548
+    },
+    {
+      "after_peak_memory": 37948,
+      "after_seconds": 0.00030037504620850086,
+      "before_peak_memory": 37948,
+      "before_seconds": 0.024259999976493418,
+      "bytes": 4096,
+      "consistent": true,
+      "scenario": "address",
+      "speedup": 80.76569702682193
+    },
+    {
+      "after_peak_memory": 76220,
+      "after_seconds": 0.0005957500543445349,
+      "before_peak_memory": 76220,
+      "before_seconds": 0.08083324995823205,
+      "bytes": 8192,
+      "consistent": true,
+      "scenario": "address",
+      "speedup": 135.68316002449654
+    },
+    {
+      "after_git_subprocesses": 11,
+      "after_peak_memory": 113340,
+      "after_seconds": 0.1915055839344859,
+      "before_git_subprocesses": 10,
+      "before_peak_memory": 113173,
+      "before_seconds": 0.19007454195525497,
+      "consistent": true,
+      "scenario": "first-push",
+      "speedup": 0.9925274138235024
+    },
+    {
+      "after_git_subprocesses": 11,
+      "after_peak_memory": 151186,
+      "after_seconds": 0.2125073749339208,
+      "before_git_subprocesses": 10,
+      "before_peak_memory": 143667,
+      "before_seconds": 0.2016419169958681,
+      "consistent": true,
+      "scenario": "history",
+      "speedup": 0.9488702077213493
+    },
+    {
+      "after_git_subprocesses": 12,
+      "after_peak_memory": 3173166,
+      "after_seconds": 0.2623897499870509,
+      "before_git_subprocesses": 11,
+      "before_peak_memory": 4201452,
+      "before_seconds": 0.2608515419997275,
+      "consistent": true,
+      "scenario": "minified",
+      "speedup": 0.9941376978811127
+    },
+    {
+      "after_git_subprocesses": 13,
+      "after_peak_memory": 283869,
+      "after_seconds": 0.2686828749720007,
+      "before_git_subprocesses": 17,
+      "before_peak_memory": 317135,
+      "before_seconds": 0.3148830001009628,
+      "consistent": true,
+      "scenario": "mixed-binary",
+      "speedup": 1.1719503899672674
+    },
+    {
+      "after_git_subprocesses": 12,
+      "after_peak_memory": 117163,
+      "after_seconds": 0.21361762494780123,
+      "before_git_subprocesses": 11,
+      "before_peak_memory": 115513,
+      "before_seconds": 0.2730025419732556,
+      "consistent": true,
+      "scenario": "ordinary",
+      "speedup": 1.2779963359295161
+    }
+  ],
+  "version": 1
+}

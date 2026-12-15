@@ -1,0 +1,126 @@
+{
+  "python": "3.12.16",
+  "results": [
+    {
+      "bytes": 1024,
+      "counts": {
+        "characters": 1024
+      },
+      "decision": "passed",
+      "peak_memory": 10637,
+      "scenario": "address",
+      "seconds": 0.00011079199612140656
+    },
+    {
+      "bytes": 2048,
+      "counts": {
+        "characters": 2048
+      },
+      "decision": "passed",
+      "peak_memory": 21084,
+      "scenario": "address",
+      "seconds": 0.00018637499306350946
+    },
+    {
+      "bytes": 4096,
+      "counts": {
+        "characters": 4096
+      },
+      "decision": "passed",
+      "peak_memory": 37948,
+      "scenario": "address",
+      "seconds": 0.00030037504620850086
+    },
+    {
+      "bytes": 8192,
+      "counts": {
+        "characters": 8192
+      },
+      "decision": "passed",
+      "peak_memory": 76220,
+      "scenario": "address",
+      "seconds": 0.0005957500543445349
+    },
+    {
+      "bytes": 16384,
+      "counts": {
+        "characters": 16384
+      },
+      "decision": "passed",
+      "peak_memory": 153820,
+      "scenario": "address",
+      "seconds": 0.0012201250065118074
+    },
+    {
+      "counts": {
+        "added_lines": 2,
+        "commits": 1,
+        "findings": 0,
+        "new_paths": 1,
+        "opaque_files": 0
+      },
+      "decision": "passed",
+      "git_subprocesses": 12,
+      "peak_memory": 117163,
+      "scenario": "ordinary",
+      "seconds": 0.21361762494780123
+    },
+    {
+      "counts": {
+        "added_lines": 1,
+        "commits": 1,
+        "findings": 0,
+        "new_paths": 1,
+        "opaque_files": 0
+      },
+      "decision": "passed",
+      "git_subprocesses": 11,
+      "peak_memory": 113340,
+      "scenario": "first-push",
+      "seconds": 0.1915055839344859
+    },
+    {
+      "counts": {
+        "added_lines": 24,
+        "commits": 24,
+        "findings": 0,
+        "new_paths": 24,
+        "opaque_files": 0
+      },
+      "decision": "passed",
+      "git_subprocesses": 11,
+      "peak_memory": 151186,
+      "scenario": "history",
+      "seconds": 0.2125073749339208
+    },
+    {
+      "counts": {
+        "added_lines": 1,
+        "commits": 1,
+        "findings": 0,
+        "new_paths": 1,
+        "opaque_files": 0
+      },
+      "decision": "passed",
+      "git_subprocesses": 12,
+      "peak_memory": 3173166,
+      "scenario": "minified",
+      "seconds": 0.2623897499870509
+    },
+    {
+      "counts": {
+        "added_lines": 1,
+        "commits": 1,
+        "findings": 0,
+        "new_paths": 7,
+        "opaque_files": 6
+      },
+      "decision": "passed",
+      "git_subprocesses": 13,
+      "peak_memory": 283869,
+      "scenario": "mixed-binary",
+      "seconds": 0.2686828749720007
+    }
+  ],
+  "version": 1
+}

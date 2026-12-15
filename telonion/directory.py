@@ -2,6 +2,7 @@
 import errno
 import hashlib
 import os
+import re
 import stat
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -298,7 +299,7 @@ def _publish_policy(repo, common, git_env):
 def _receipt_inside_stage(directory, common):
     root = Path(os.path.realpath(directory))
     folder = Path(os.path.realpath(receipt_folder(common)))
-    if root == folder or root in folder.parents:
+    if root == folder or root in folder.parents or folder in root.parents:
         return True
     try:
         info = root.stat()
@@ -335,8 +336,12 @@ def _stage_directories(directory):
     return seen
 
 
-def inspect_directory(repo, directory, target, *, save=False, details=False):
+def inspect_directory(repo, directory, target, *, save=False, details=False, expected_destination=None,
+                      expected_tree=None):
     """A path-free public result and optional masked findings for a person. Discard partial reads on error."""
+    if (expected_destination is not None and not re.fullmatch(r'sha256:[0-9a-f]{64}', expected_destination)
+            or expected_tree is not None and not re.fullmatch(r'tree-v1:sha256:[0-9a-f]{64}', expected_tree)):
+        return incomplete('invalid_arguments'), []
     common = destination_id = None
     stage_dirs = set() if save else None
     failure = 'repository_unavailable'
@@ -349,6 +354,14 @@ def inspect_directory(repo, directory, target, *, save=False, details=False):
         targets, approvals, allow_code, words = _publish_policy(repo, common, env)
         failure = 'directory_unreadable'
         record, messages = _inspect_tree(directory, key, key in targets, approvals, words, allow_code, details, stage_dirs)
+        mismatches = set(record['reasons'])
+        if expected_destination is not None and record['destination_id'] != expected_destination:
+            mismatches.add('destination_mismatch')
+        if expected_tree is not None and record['tree_digest'] != expected_tree:
+            mismatches.add('tree_mismatch')
+        record['reasons'] = sorted(mismatches)
+        if mismatches:
+            record['decision'] = 'held'
     except (GitError, OSError, UnicodeError, RecursionError) as e:
         record = incomplete(str(e) if isinstance(e, DirectoryError) else failure, destination_id)
         messages = []

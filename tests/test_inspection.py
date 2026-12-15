@@ -1,4 +1,5 @@
 """Destination rules, the inspection receipt, and the push as negotiated by Git."""
+import io
 import json
 import os
 import subprocess
@@ -101,13 +102,25 @@ class Inspection(Box):
         self.assertEqual(self.git(self.r, 'ls-remote', 'origin'), '')
 
     def test_incomplete_commit_object_stops_the_read(self):
-        def short_read(repo, *args, **kwargs):
-            data = git(repo, *args, **kwargs)
-            if args == ('cat-file', '--batch'):
-                return data[:-2]
-            return data
+        from telonion import scan
+        body = self.git(self.r, 'cat-file', 'commit', self.base).encode()
+        framed = f'{self.base} commit {len(body)}\n'.encode() + body + b'\n'
 
-        with patch('telonion.scan.git', short_read), self.assertRaises(GitError):
+        class ShortBatch:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(framed[:-2])
+
+            def wait(self):
+                return 0
+
+            def poll(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        with patch.object(scan, '_cat_file_batch', return_value=ShortBatch()), self.assertRaises(GitError):
             read_push(self.r, [self.base])
 
     def test_preview_and_hook_read_only_outgoing_tags(self):

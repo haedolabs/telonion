@@ -48,13 +48,19 @@ def set_destination(repo, name, mode):
         key = named_endpoint(repo, name)
     # One locked Git config update. A removed final entry still holds unknown destinations.
     git(repo, 'config', '--local', '--replace-all', 'telonion.destination', f'{name} {mode} {key}',
-        '^' + re.escape(name) + ' ')
+        '^' + re.escape(name) + '[[:space:]]')
 
 
 def approve_file(repo, name, path, revision, remove=False):
-    key = named_endpoint(repo, name)
-    if destinations(repo).get(name) != ('release', key):
-        raise GitError('approve the release destination first')
+    rules = destinations(repo)
+    if remove:
+        if name not in rules:
+            raise GitError('no destination rule for this remote')
+        key = rules[name][1]
+    else:
+        key = named_endpoint(repo, name)
+        if rules.get(name) != ('release', key):
+            raise GitError('approve the release destination first')
     if not path or path.startswith('/') or any(s in ('', '.', '..') for s in path.split('/')):
         raise GitError('use a file path relative to the repository root')
     commit = git(repo, 'rev-parse', '--verify', '--end-of-options', revision + '^{commit}').strip()

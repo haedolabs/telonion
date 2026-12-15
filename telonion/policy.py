@@ -5,7 +5,7 @@ import os
 from . import count, credits
 from .destinations import (PUBLISH_DESTINATION, PUBLISH_FILE, approved_files, destination_states, label,
                            publish_approvals, publish_repository)
-from .scan import GitError, cleaner, git, read_words, repository_root, setting
+from .scan import GitError, cleaner, git, read_words, repository_root, setting, typed_policy
 
 
 @dataclass(frozen=True)
@@ -80,6 +80,7 @@ def read_policy(repo, *, on_pattern=None):
     env.update(GIT_DIR=repository.git_dir, GIT_COMMON_DIR=repository.common)
     if repo != repository.git_dir:
         env['GIT_WORK_TREE'] = repo
+    typed_policy(repo, env)
     words = read_words(repo, common=repository.common, git_env=env, on_pattern=on_pattern)
     clean = cleaner(words)
     blocked = ['Credentials and key files such as .env and *.pem.',

@@ -11,7 +11,7 @@ from . import NAME, count, credits, fingerprint, listed, runtime, short_path
 from .destinations import approved_files, destinations, endpoint, label, named_endpoint
 from .receipts import inspection_record, save_receipt
 from .scan import (OBJECT_ID, OLD, GitError, ListError, advertised, cleaner, config, env, git, own_words_path, present,
-                   read_commit, read_push, read_words, setting, words_path)
+                   read_commit, read_push, read_words, setting, typed_policy, words_path)
 
 HOOKS = ('pre-push', 'pre-commit', 'commit-msg')
 MARK = 'Telonion pre-push hook'
@@ -137,17 +137,21 @@ def _read_updates(repo, refs, remote, url, words, stops, notes):
         tips.append(lsha)
         names.append(rref)
     advertised_objects = []
+    receiver_listing = 'not_used'
     if tips:
         try:
             advertised_objects = advertised(repo, url)
             stop += advertised_objects
+            receiver_listing = 'verified'
         except GitError:
             stop = []
+            receiver_listing = 'fallback'
             notes.append('could not list the remote refs; the full outgoing history was read')
     reading = read_push(repo, tips, stop, words, setting(repo, 'allowCode', both=True), tag_refs=(), ref_names=names,
                         credit_check=credits.in_message if credits.on(repo) else None,
                         advertised_objects=advertised_objects)
     reading['ref_updates'] = len(refs.splitlines())
+    reading['receiver_listing'] = receiver_listing
     return reading
 
 
@@ -222,6 +226,7 @@ def inspect_push(argv, refs, repo, first=None, preview=False):
     remote, words, r, policy = 'the destination', None, None, 'unread'
     stops, notes, code = [], [], 0
     try:
+        typed_policy(repo)
         rules = destinations(repo)
         policy = 'unapproved' if rules else 'default'
         required = 'pre-push' in required_hooks(repo)
@@ -298,6 +303,7 @@ def commit_hook(name, argv, repo=None, first=None):
     chained = f'{name}.chained'
     repo = repo or os.getcwd()
     check_pinned_hook(repo)
+    typed_policy(repo)
     own = run_first(first, argv, required=name in required_hooks(repo))
     if own:
         return own, [f"{NAME}: this repository's own {name} check ({chained}) stopped the commit, so {NAME} did not read it"]
@@ -389,10 +395,29 @@ def hook_body(name='pre-push', release=None):
 
 def _read(path):
     try:
-        with open(path, encoding='utf-8', errors='replace') as f:
+        with open(path, 'rb') as f:
             return f.read()
-    except FileNotFoundError:
+    except (FileNotFoundError, IsADirectoryError):
         return None
+
+
+def _generated_wrapper(text, name):
+    """Recognize only the shell wrapper family Telonion and Push Gate wrote, not a marker in another program."""
+    if text is None or b'\0' in text:
+        return False
+    normalized = text.replace(b'\r\n', b'\n')
+    lines = normalized.splitlines(keepends=True)
+    if len(lines) < 3 or lines[0] != b'#!/bin/sh\n':
+        return False
+    markers = (f'# {mark(name)}'.encode(), f'# {old_mark(name)}'.encode())
+    if not any(lines[1].startswith(marker) for marker in markers):
+        return False
+    starts = [index for index, line in enumerate(lines[2:], 2) if line.startswith(b'exec ')]
+    if len(starts) != 1:
+        return False
+    command = b''.join(lines[starts[0]:])
+    chained = f'--first "$(dirname "$0")/{name}.chained"'.encode()
+    return (b' hook ' in command and chained in command and command.rstrip(b'\n').endswith(b'"$@"'))
 
 
 _NEEDS_UPDATE = ('out of date', 'not executable', 'command unavailable')
@@ -412,13 +437,15 @@ def check_pinned_hook(repo):
 
 
 def hook_kind(path, name, release=None):
-    text = _read(path)
-    if text is None:
+    if not os.path.lexists(path):
         return 'none'
-    if mark(name) not in text and old_mark(name) not in text:
+    if os.path.islink(path) or not os.path.isfile(path):
+        return "another tool's"
+    text = _read(path)
+    if not _generated_wrapper(text, name):
         return "another tool's"
     try:
-        expected = hook_body(name, release)
+        expected = hook_body(name, release).encode('utf-8')
     except (OSError, UnicodeError):
         return 'command unavailable'
     if text != expected:
@@ -547,12 +574,19 @@ def _management_cleaner(repo, *, require_repo=False):
         return lambda path: '[path]'
 
 
-def install(repo, update=False, pin=False):
+def install(repo, update=False, pin=False, repair=False):
     """Telonion's hooks written into `repo`: pre-push, pre-commit, and commit-msg. A hook of one of those names that
     the repository has of its own is kept beside Telonion's as <name>.chained. Nothing is
     written when core.hooksPath sends git to a shared folder, or when another tool's hook stands where Telonion's
     was with a different one chained beside it. With `update`, the pre-push hook is put in place and the commit hooks
     only where Telonion's (or Push Gate's) already are: no commit check is added. -> (done, words)."""
+    if repair:
+        if pin:
+            raise GitError('--repair uses the already selected pin and cannot be combined with --pin')
+        selected = runtime.configured(repo)
+        if not selected:
+            raise GitError('no pinned hook installation is selected')
+        runtime.repair(selected)
     s = state(repo)
     clean = _management_cleaner(repo, require_repo=s['path'] is not None)
     if s['path'] is None:
@@ -567,10 +601,15 @@ def install(repo, update=False, pin=False):
     for n, h in s['hooks'].items():
         if h['chain_missing']:
             return False, f'restore the required {n}.chained hook and its execute permission first'
-        if h['hook'] == "another tool's" and h['chained'] and _read(h['path'] + '.chained') != _read(h['path']):
-            return False, (f"another tool's {n} hook is at {clean(h['path'])}, and the {n}.chained beside it is a "
-                           f'different one: look at both, keep the one this repository needs as {n}.chained, then '
-                           'run telonion install again')
+        if os.path.islink(h['path']) and not os.path.exists(h['path']):
+            return False, f'the {n} hook is a dangling symbolic link; resolve its ownership before installation'
+        if h['hook'] == "another tool's" and h['chained']:
+            path, chain = h['path'], h['path'] + '.chained'
+            if (_read(path) != _read(chain) or os.path.islink(chain) and not os.path.exists(chain)
+                    or os.access(path, os.X_OK) != os.access(chain, os.X_OK)):
+                return False, (f"another tool's {n} hook is at {clean(path)}, and the {n}.chained beside it is a "
+                               f'different or unusable one: look at both, keep the one this repository needs as '
+                               f'{n}.chained, then run telonion install again')
     release = runtime.pin() if pin else s['release']
     if release and not runtime.verified(release):
         return False, 'the pinned hook installation does not match its digest'
@@ -664,9 +703,20 @@ def uninstall(repo):
 # The hooks in git's template, for every repository made or cloned after them.
 
 def _global(key, *kind):
-    r = subprocess.run(['git', 'config', '--global', *kind, '--get', key], capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL)
-    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+    """One effective global value and the file that supplied it, following includes explicitly."""
+    r = subprocess.run(['git', 'config', '--global', '--includes', '--show-origin', *kind, '--get-all', key],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode == 1 and not r.stdout:
+        return None, None
+    if r.returncode:
+        raise GitError('git template settings could not be read')
+    records = r.stdout.splitlines()
+    if len(records) != 1:
+        raise GitError('git template settings are ambiguous')
+    origin, separator, value = records[0].partition('\t')
+    if not separator or not value:
+        raise GitError('git template settings could not be read')
+    return value, origin.removeprefix('file:')
 
 
 def own_template():
@@ -705,12 +755,12 @@ def template_state():
     """Whether repositories made from now on get Telonion's hooks: git's template folder (init.templateDir, a global
     setting), or None, and each hook there (`hooks`: {name: 'in place', 'out of date', "another tool's", or
     'none'}); the pre-push hook's is also `hook`."""
-    d = _global('init.templateDir', '--type=path')
+    d, origin = _global('init.templateDir', '--type=path')
     if not d:
-        return dict(dir=None, hook='none', hooks={n: 'none' for n in HOOKS})
+        return dict(dir=None, origin=None, hook='none', hooks={n: 'none' for n in HOOKS})
     d = os.path.expanduser(d)
     hooks = _template_hooks(d)
-    return dict(dir=d, hook=hooks['pre-push'], hooks=hooks)
+    return dict(dir=d, origin=origin, hook=hooks['pre-push'], hooks=hooks)
 
 
 def template_on(update=False):
@@ -735,24 +785,28 @@ def template_on(update=False):
         return False, (f"git's template ({short_path(d, clean)}) has another tool's {listed(other)} "
                        f"{'hook' if len(other) == 1 else 'hooks'}: its hooks were left in place")
     moved = False
-    if t['dir'] and _same(d, old_template()) and not os.path.lexists(own_template()):
-        new = own_template()                       # Push Gate's own folder, moved to Telonion's name
+    old = None
+    if t['dir'] and _same(d, old_template()):
+        if os.path.lexists(own_template()):
+            return False, 'both old and current Telonion template folders exist; resolve their ownership first'
+        new = own_template()
         os.makedirs(os.path.dirname(new), exist_ok=True)
-        os.rename(d, new)
-        r = subprocess.run(['git', 'config', '--global', 'init.templateDir', new], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL)
-        if r.returncode:
-            os.rename(new, d)
-            return False, 'could not set init.templateDir'
-        d, moved = new, True
+        shutil.copytree(d, new, symlinks=True)
+        old, d, moved = d, new, True
+        hooks = _template_hooks(d)
     for n, k in hooks.items():
         if k != 'in place' and not (update and n != 'pre-push' and k not in _NEEDS_UPDATE):
             _write_hook(os.path.join(d, 'hooks', n), n)
-    if t['dir'] is None:
-        r = subprocess.run(['git', 'config', '--global', 'init.templateDir', d], capture_output=True, text=True,
+    if t['dir'] is None or moved:
+        command = ['git', 'config', '--global'] if not moved else ['git', 'config', '--file', t['origin']]
+        r = subprocess.run([*command, '--replace-all', 'init.templateDir', d], capture_output=True, text=True,
                            stdin=subprocess.DEVNULL)
         if r.returncode:
+            if moved:
+                shutil.rmtree(d, ignore_errors=True)
             return False, 'could not set init.templateDir'
+        if old is not None:
+            shutil.rmtree(old)
     return True, (f"repositories made or cloned from now on get the hooks from git's template ({short_path(d, clean)})"
                   + (f' (moved from {short_path(old_template(), clean)})' if moved else ''))
 
@@ -768,7 +822,9 @@ def template_off():
         os.remove(os.path.join(t['dir'], 'hooks', n))
     if ("another tool's" not in t['hooks'].values()
             and (_same(t['dir'], own_template()) or _same(t['dir'], old_template()))):
-        r = subprocess.run(['git', 'config', '--global', '--unset', 'init.templateDir'], capture_output=True,
+        command = (['git', 'config', '--file', t['origin']] if t.get('origin')
+                   else ['git', 'config', '--global'])
+        r = subprocess.run([*command, '--unset-all', 'init.templateDir'], capture_output=True,
                            stdin=subprocess.DEVNULL)
         if r.returncode:
             return False, "the hooks were taken out of git's template, but init.templateDir could not be unset"

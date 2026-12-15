@@ -600,5 +600,39 @@ class Install(Box):
         self.assertFalse(hook.install(self.box)[0])
 
 
+class Interpreter(Box):
+    def executable(self, *parts):
+        path = os.path.join(self.box, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            f.write('#!/bin/sh\n')
+        os.chmod(path, 0o755)
+        return path
+
+    def test_a_python3_inside_a_virtual_environment_is_passed_over(self):
+        env = self.executable('app', 'venv', 'bin', 'python3')
+        open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
+        plain = self.executable('system', 'bin', 'python3')
+        search = os.pathsep.join([os.path.dirname(env), os.path.dirname(plain)])
+        self.assertEqual(hook.interpreter(search), plain)
+
+    def test_the_first_python3_outside_one_is_taken(self):
+        first = self.executable('one', 'bin', 'python3')
+        second = self.executable('two', 'bin', 'python3')
+        self.assertEqual(hook.interpreter(os.pathsep.join([os.path.dirname(first), os.path.dirname(second)])), first)
+
+    def test_empty_entries_and_files_that_cannot_run_are_skipped(self):
+        idle = self.executable('idle', 'python3')
+        os.chmod(idle, 0o644)
+        plain = self.executable('system', 'bin', 'python3')
+        self.assertEqual(hook.interpreter(os.pathsep.join(['', os.path.dirname(idle), os.path.dirname(plain)])), plain)
+
+    def test_with_none_on_the_path_a_virtual_environment_is_still_not_chosen(self):
+        env = self.executable('app', 'venv', 'bin', 'python3')
+        open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
+        with patch.object(hook.sys, 'executable', env):
+            self.assertEqual(hook.interpreter(os.path.dirname(env)), '/usr/bin/python3')
+
+
 if __name__ == '__main__':
     unittest.main()

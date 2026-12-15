@@ -18,8 +18,25 @@ MARK = 'Telonion pre-push hook'
 CHAINED = 'pre-push.chained'                       # a repository's own pre-push hook, kept beside Telonion's
 TRANSFER_HOLD = 'the separate upload hook has no destination approval'
 LAUNCHER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'bin', 'telonion')
-PY = shutil.which('python3') or sys.executable or '/usr/bin/python3'   # the PATH's python3, a stable link, not a
-                                                                       # versioned path that an upgrade removes
+def _in_virtual_environment(path):
+    return os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(path)), 'pyvenv.cfg'))
+
+
+def interpreter(search=None):
+    """The python3 that hooks run: the first on PATH outside a virtual environment. A link on PATH survives upgrades
+    that remove versioned paths; an environment belongs to whatever made it and goes away with it."""
+    search = os.environ.get('PATH', '') if search is None else search
+    for folder in search.split(os.pathsep):
+        candidate = os.path.join(folder, 'python3')
+        if folder and os.path.isfile(candidate) and os.access(candidate, os.X_OK) and \
+                not _in_virtual_environment(candidate):
+            return candidate
+    if sys.executable and not _in_virtual_environment(sys.executable):
+        return sys.executable
+    return '/usr/bin/python3'
+
+
+PY = interpreter()
 LIMIT = 30                                         # hits listed for each kind; the rest are counted
 
 

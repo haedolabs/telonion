@@ -160,7 +160,7 @@ For a prepared directory, a repository's own list or a file it includes can cont
 
 ## Every repository
 
-`telonion install` writes pre-push, pre-commit, and commit-msg. An existing hook moves beside Telonion's as `<name>.chained` and gets Git's arguments and input. Both must pass. Commit hooks and ordinary pre-push checks in repositories without destination rules run first. A pre-push hook in a repository with destination rules waits for inspection.
+`telonion install` writes pre-push, pre-commit, and commit-msg. An existing hook moves beside Telonion's as `<name>.chained` and gets Git's arguments and input. Both must pass. Commit hooks and ordinary pre-push checks in repositories without destination rules run first. A pre-push hook in a repository with destination rules waits for inspection. Each wrapper runs the first `python3` on `PATH` that is not inside a virtual environment (a folder with `pyvenv.cfg` above its `bin`), so a hook never depends on another application's environment; with none on `PATH`, `/usr/bin/python3`.
 
 The standard Git LFS pre-push hook uploads objects to a separate service. Telonion recognizes its `git lfs pre-push` invocation as a transfer hook; identify other upload hooks with `git config --local telonion.transferHook true`. Without destination rules, a transfer hook runs only after the Git inspection passes. With destination rules, a recognized transfer hook or an outgoing LFS pointer holds the push: Git endpoint approval cannot authorize that separate transfer. Approving a pointer as a file cannot release it. Custom hooks are trusted local programs; Telonion does not sandbox them.
 

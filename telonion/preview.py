@@ -12,7 +12,7 @@ from .receipts import inspection_record, save_receipt
 from .scan import GitError
 
 
-def live_preview(repo, remote, refs, follow_tags=False, receipt=False):
+def live_preview(repo, remote, refs, follow_tags=False, receipt=False, details=False):
     try:
         code, lines, records = _decisions(repo, remote, refs, follow_tags)
     except (GitError, OSError, UnicodeError) as error:
@@ -22,7 +22,7 @@ def live_preview(repo, remote, refs, follow_tags=False, receipt=False):
     if receipt or os.environ.get('TELONION_RECEIPT') == '1':
         for record in records:
             save_receipt(repo, record)
-    return code, lines
+    return (code, lines, records) if details else (code, lines)
 
 
 def _decisions(repo, remote, refs, follow_tags):

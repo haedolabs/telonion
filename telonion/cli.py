@@ -12,8 +12,9 @@ from .directory import approve_directory_file, incomplete, inspect_directory
 from .hook import (HOOKS, LAUNCHER, TRANSFER_HOLD, commit_hook, inspect_push, install, prepush, state, template_off,
                    template_on, template_state, uninstall)
 from .preview import live_preview
+from . import results
 from .scan import (GitError, ListError, Words, cleaner, fetched, own_words_path, read_commit, read_push,
-                   read_words, setting, words_path)
+                   read_words, repository_root, setting, typed_policy, words_path)
 
 ABOUT = (f'{NAME} checks Git commits, pushes, and prepared publish directories for private words and credentials. '
          'Destination and file approvals bind a release to what was inspected.')
@@ -81,38 +82,58 @@ def _directory_result(record, messages, as_json):
     return {'passed': 0, 'held': 1, 'incomplete': 2}[record['decision']]
 
 
+def _check_source(a):
+    if a.staged:
+        return 'staged'
+    if a.live:
+        return 'preview'
+    return 'history'
+
+
+def _check_error(a, message, code='invalid_arguments'):
+    if a.json:
+        record = results.incomplete(_check_source(a), code)
+        print(json.dumps(record, sort_keys=True))
+    else:
+        print(message)
+    return 2
+
+
 def cmd_check(a):
     repo = a.C
-    if a.directory is not None or a.destination is not None or a.json:
+    if (a.directory is not None or a.destination is not None or a.expect_destination_id is not None
+            or a.expect_tree_digest is not None):
         if (a.directory is None or a.destination is None or a.refs or a.follow_tags or a.remote is not None
-                or a.message is not None or a.file is not None):
+                or a.message is not None or a.file is not None or a.live or a.staged or a.all):
             return _directory_result(incomplete('invalid_arguments'), [], a.json)
-        record, messages = inspect_directory(repo, a.directory, a.destination, save=a.receipt, details=not a.json)
+        record, messages = inspect_directory(repo, a.directory, a.destination, save=a.receipt, details=not a.json,
+                                             expected_destination=a.expect_destination_id,
+                                             expected_tree=a.expect_tree_digest)
         return _directory_result(record, messages, a.json)
     if (a.receipt or a.follow_tags) and not a.live:
-        print('--receipt needs --live or --directory; --follow-tags needs --live')
-        return 2
+        return _check_error(a, '--receipt needs --live or --directory; --follow-tags needs --live')
     if a.staged and a.refs:
-        print('--staged reads what is staged for the next commit: it takes no tip')
-        return 2
+        return _check_error(a, '--staged reads what is staged for the next commit: it takes no tip')
     if not a.staged and (a.message is not None or a.file):
-        print('-m and -F go with --staged: a message is read with what the next commit adds')
-        return 2
+        return _check_error(a, '-m and -F go with --staged: a message is read with what the next commit adds')
     if a.live:
-        code, lines = live_preview(repo, a.remote, a.refs, a.follow_tags, a.receipt)
-        print('\n'.join(lines))
+        code, lines, records = live_preview(repo, a.remote, a.refs, a.follow_tags, a.receipt, details=True)
+        if a.json:
+            print(json.dumps(results.combine('preview', [results.from_receipt(record) for record in records]),
+                             sort_keys=True))
+        else:
+            print('\n'.join(lines))
         return code
     if len(a.refs) > 1:
-        print('an offline check takes one tip')
-        return 2
+        return _check_error(a, 'an offline check takes one tip')
     path = words_path(repo)
     try:
         words = read_words(repo)
-    except ListError as e:
-        print(str(e))
-        return 2
-    except OSError:
-        print('a word list could not be read')
+        typed_policy(repo)
+    except (ListError, OSError, GitError) as error:
+        if a.json:
+            return _check_error(a, '', 'policy_unavailable')
+        print(str(error) if isinstance(error, ListError) else 'a word list could not be read')
         return 2
     if a.staged:
         message = a.message
@@ -121,18 +142,27 @@ def cmd_check(a):
                 with open(a.file, encoding='utf-8', errors='replace') as f:
                     message = f.read()
             except OSError:
-                print('the message file could not be read')
-                return 2
+                return _check_error(a, 'the message file could not be read', 'message_unavailable')
         try:
-            r = read_commit(repo, words, message=message)
+            r = read_commit(repo, words, message=message, collect=not a.json)
             if message is not None and credits.on(repo):
-                r['credits'] = credits.in_message(message)
+                found_credits = credits.in_message(message)
+                r['finding_counts']['credit_line'] = len(found_credits)
+                if not a.json:
+                    r['credits'] = found_credits
         except GitError as e:
+            if a.json:
+                return _check_error(a, '', 'history_incomplete')
             print(f'nothing read: {e}')
             return 2
+        record = results.inspection('staged', r, word_list_available=words is not None)
+        if a.json:
+            print(json.dumps(record, sort_keys=True))
+            return results.exit_code(record)
         print(f'{NAME}: the next commit, as staged: {_count(r["lines"], "added line")} and '
               f'{_count(r["files"], "new file name")}' + (', and its message' if message is not None else ''))
-        return _report(r, words, path)
+        _report(r, words, path)
+        return results.exit_code(record)
     tip = a.refs[0] if a.refs else 'HEAD'
     remote = a.remote or 'origin'
     clean = cleaner(words)
@@ -145,15 +175,23 @@ def cmd_check(a):
             against = (f'what this checkout last fetched from {shown_remote}' if stop
                        else f'every commit {shown_tip} reaches (nothing was fetched from {shown_remote})')
         r = read_push(repo, [tip], stop, words, setting(repo, 'allowCode', both=True),
-                      credit_check=credits.in_message if credits.on(repo) else None)
+                      credit_check=credits.in_message if credits.on(repo) else None, collect=not a.json)
     except GitError as e:
+        if a.json:
+            return _check_error(a, '', 'history_incomplete')
         print(f'nothing read: {e}')
         return 2
+    record = results.inspection('history', r, word_list_available=words is not None,
+                                receiver_listing='not_used' if a.all else 'last_fetch')
+    if a.json:
+        print(json.dumps(record, sort_keys=True))
+        return results.exit_code(record)
     print(clean(f'{NAME}: offline estimate for {shown_tip}, against {against}: {_count(r["commits"], "commit")}, '
                 f'{_count(r["lines"], "added line")}, and {_count(r["files"], "new file name")}'))
     if r['opaque']:
         print(f'  {_count(len(r["opaque"]), "opaque file version")}; readable blob text checked')
-    return _report(r, words, path)
+    _report(r, words, path)
+    return results.exit_code(record)
 
 
 def cmd_destination(a):
@@ -195,7 +233,8 @@ def cmd_approve(a):
 def _diagnostics(repo, *, require_repo=False, release=False):
     """Paths and labels may be shown only if all applicable private words are available for masking."""
     try:
-        words = read_words(repo, require_repo=require_repo)
+        environment_root = repository_root(repo) if release and require_repo else None
+        words = read_words(repo, require_repo=require_repo, environment_root=environment_root)
         if release and not (words and words.words):
             raise ListError('the release requires a private-word policy with blocking patterns')
         return cleaner(words), None
@@ -213,7 +252,7 @@ def _say(repo, message, fallback, *, path=None):
 
 
 def cmd_install(a):
-    done, words = install(a.C, update=a.update, pin=a.pin)
+    done, words = install(a.C, update=a.update, pin=a.pin, repair=a.repair)
     _say(a.C, words, 'Hook installation checked' if done else 'Hook installation stopped')
     return 0 if done else 1
 
@@ -267,58 +306,116 @@ def _healthy_status(s, problem, rules, release, strict):
     required = HOOKS if strict and s['commits'] else ('pre-push',)
     if any(s['hooks'][name]['hook'] != 'in place' for name in required):
         return False
+    if release is not None:
+        return rules.get(release) not in ('endpoint changed', 'endpoint unavailable')
     return not {'endpoint changed', 'endpoint unavailable'}.intersection(rules.values())
 
 
 def cmd_status(a):
-    first_clean, first_problem = None, None
-    healthy = True
-    for index, repo in enumerate(a.repos or ['.']):
-        s = state(repo)
-        states = destination_states(repo) if s['path'] is not None else {}
-        clean, problem = _diagnostics(repo, require_repo=s['path'] is not None,
-                                      release=a.release is not None or 'release' in states.values())
-        if index == 0:
-            first_clean, first_problem = clean, problem
+    first_clean = None
+    healthy, operational = True, False
+    structured = []
+
+    def say(*values):
+        if not a.json:
+            print(*values)
+
+    for index, repo in enumerate(a.repos or ['.'], 1):
+        try:
+            s = state(repo)
+            if s['path'] is not None:
+                typed_policy(repo)
+            states = destination_states(repo) if s['path'] is not None else {}
+            release_policy = a.release is not None or 'release' in states.values()
+            clean, problem = _diagnostics(repo, require_repo=s['path'] is not None, release=release_policy)
+        except (GitError, OSError, UnicodeError) as error:
+            operational, healthy = True, False
+            say(f'repository {index}: {error if isinstance(error, GitError) else "repository settings could not be read"}')
+            structured.append(results.status_repository(reasons=('policy_unavailable',), complete=False,
+                                                        policy_mode='unread'))
+            continue
+        if first_clean is None:
+            first_clean = clean
         place = clean(repo) if clean else 'repository'
         if clean and place == repo:
             place = _home(os.path.abspath(repo), clean)
         if s['path'] is None:
-            print(f'{place}: not a git repository')
+            say(f'{place}: not a git repository')
             healthy = False
-            continue
-        chained = [n for n, h in s['hooks'].items() if h['chained']]
-        if 'release' in states.values():
-            approved_files(repo)
-        healthy = _healthy_status(s, problem, states, a.release, a.strict) and healthy
-        deferred = bool(states) or s['transfer']
-        hooks = _hooks_words({n: h['hook'] for n, h in s['hooks'].items()}, 'telonion install',
-                             [n for n in chained if n != 'pre-push' or not deferred])
-        if states and s['transfer']:
-            hooks += f'; {TRANSFER_HOLD}'
-        elif deferred and 'pre-push' in chained:
-            hooks += '; the chained pre-push hook waits for inspection'
-        missing = [n for n, h in s['hooks'].items() if h['chain_missing']]
-        if missing:
-            hooks += f'; required chained hooks unavailable: {listed(missing)}'
-        if s['release']:
-            hooks += f'; pinned installation {s["release"][:12]}' if s['verified'] else '; pinned installation unavailable'
-        if a.release is not None and states.get(a.release) != 'release':
-            hooks += '; the requested release endpoint is not approved'
-        if not s['commits']:
-            hooks += '; the commit check is off here (telonion.checkCommits)'
-        remotes = ', '.join(clean(label(n)) if clean else '[remote]' for n in s['remotes'])
-        remotes = f'remotes: {remotes}' if remotes else 'no remote'
-        sent = f'; core.hooksPath: {_home(s["hooks_path"], clean) if clean else "[path]"}' if s['hooks_path'] else ''
-        own = _own_words(repo, clean) if clean else None
-        rules = destination_labels(states, clean) if clean else '[configured]'
-        old = (f"; under Push Gate's names: {listed(s['old'])} (telonion install moves them)" if s['old'] else '')
-        print(f'{place}: {hooks}; {remotes}{sent}' + (f'; its own word list: {clean(own)}' if own else '') + old
-              + (f'; destinations: {rules}' if states else ''))
-        if index and problem:
-            print(problem)
-    print(first_problem or first_clean(_words_line(words_path(a.repos[0] if a.repos else '.'), first_clean)))
-    print(_template_line(first_clean))
+            structured.append(results.status_repository(reasons=('repository_unavailable',), policy_mode='unread',
+                                                        word_list_available=clean is not None))
+        else:
+            try:
+                chained = [n for n, h in s['hooks'].items() if h['chained']]
+                selected_release = states.get(a.release) if a.release is not None else None
+                approval_count = 0
+                if selected_release == 'release' or a.release is None and 'release' in states.values():
+                    approval_count = len(approved_files(repo))
+                repo_healthy = _healthy_status(s, problem, states, a.release, a.strict)
+                healthy = repo_healthy and healthy
+                deferred = bool(states) or s['transfer']
+                hooks = _hooks_words({n: h['hook'] for n, h in s['hooks'].items()}, 'telonion install',
+                                     [n for n in chained if n != 'pre-push' or not deferred])
+                if states and s['transfer']:
+                    hooks += f'; {TRANSFER_HOLD}'
+                elif deferred and 'pre-push' in chained:
+                    hooks += '; the chained pre-push hook waits for inspection'
+                missing = [n for n, h in s['hooks'].items() if h['chain_missing']]
+                if missing:
+                    hooks += f'; required chained hooks unavailable: {listed(missing)}'
+                if s['release']:
+                    hooks += (f'; pinned installation {s["release"][:12]}' if s['verified']
+                              else '; pinned installation unavailable')
+                if a.release is not None and selected_release != 'release':
+                    hooks += '; the requested release endpoint is not approved'
+                if not s['commits']:
+                    hooks += '; the commit check is off here (telonion.checkCommits)'
+                remotes = ', '.join(clean(label(n)) if clean else '[remote]' for n in s['remotes'])
+                remotes = f'remotes: {remotes}' if remotes else 'no remote'
+                sent = (f'; core.hooksPath: {_home(s["hooks_path"], clean) if clean else "[path]"}'
+                        if s['hooks_path'] else '')
+                own = _own_words(repo, clean) if clean else None
+                rules = destination_labels(states, clean) if clean else '[configured]'
+                old = f"; under Push Gate's names: {listed(s['old'])} (telonion install moves them)" if s['old'] else ''
+                say(f'{place}: {hooks}; {remotes}{sent}' + (f'; its own word list: {clean(own)}' if own else '')
+                    + old + (f'; destinations: {rules}' if states else ''))
+                codes = set()
+                if problem:
+                    codes.add('word_list_unavailable')
+                if not repo_healthy:
+                    if a.release is not None and selected_release != 'release':
+                        codes.add('destination_unapproved')
+                    if a.release is not None and s['transfer']:
+                        codes.add('transfer_unapproved')
+                    relevant = ([selected_release] if a.release is not None else list(states.values()))
+                    codes.update(value.replace(' ', '_') for value in relevant
+                                 if value in ('endpoint changed', 'endpoint unavailable'))
+                    required = HOOKS if a.strict and s['commits'] else ('pre-push',)
+                    if (not s['verified'] or missing or any(s['hooks'][name]['hook'] != 'in place' for name in required)
+                            or not codes):
+                        codes.add('hook_unhealthy')
+                mode = selected_release or ('release' if 'release' in states.values()
+                                            else 'unapproved' if states else 'default')
+                health = {name: h['hook'].replace(' ', '_').replace("'s", 's') for name, h in s['hooks'].items()}
+                structured.append(results.status_repository(
+                    reasons=codes, policy_mode=mode, word_list_available=clean is not None, hook_health=health,
+                    destinations=[{'mode': value} for value in states.values()], approved_files=approval_count))
+            except (GitError, OSError, UnicodeError) as error:
+                operational, healthy = True, False
+                say(f'{place}: {error if isinstance(error, GitError) else "repository settings could not be read"}')
+                structured.append(results.status_repository(reasons=('policy_unavailable',), complete=False,
+                                                            policy_mode='unread'))
+                continue
+        if problem:
+            say(problem)
+        elif clean:
+            root = repository_root(repo) if release_policy and s['path'] is not None else None
+            say(clean(_words_line(words_path(repo, root), clean)))
+    say(_template_line(first_clean))
+    if a.json:
+        print(json.dumps(results.status(structured, operational=operational), sort_keys=True))
+    if operational:
+        return 2
     return int((a.strict or a.release is not None) and not healthy)
 
 
@@ -376,7 +473,48 @@ def _words_line(path, clean):
     return f'word list: {_home(path, clean)}: {_counts(words)} (its lines are never printed)'
 
 
+def _lint_words(repo):
+    warnings_found, failures = [], []
+
+    def issue(code, where):
+        warnings_found.append({'code': code, 'location': where})
+
+    try:
+        typed_policy(repo)
+    except (GitError, OSError, UnicodeError):
+        failures.append({'code': 'invalid_policy_setting', 'location': 'repository settings'})
+    words = None
+    try:
+        words = read_words(repo, on_issue=issue)
+    except ListError as error:
+        failures.append({'code': 'policy_unavailable', 'location': str(error)})
+    except (GitError, OSError, UnicodeError):
+        failures.append({'code': 'policy_unavailable', 'location': 'selected word lists'})
+    counts = dict(patterns=len(words.words) if words else 0, allow_lines=len(words.allows) if words else 0,
+                  exact_exceptions=len(words.publish_exact) if words else 0,
+                  included_files=words.included[0] if words else 0)
+    return dict(version=1, source='words', decision='incomplete' if failures else 'passed',
+                warning_count=len(warnings_found), failure_count=len(failures), warnings=warnings_found,
+                failures=failures, counts=counts)
+
+
 def cmd_words(a):
+    if a.lint:
+        if a.init:
+            print('--lint cannot be combined with --init')
+            return 2
+        record = _lint_words(a.C)
+        if a.json:
+            print(json.dumps(record, sort_keys=True))
+        else:
+            print(f'word list lint: {record["warning_count"]} warnings and {record["failure_count"]} failures')
+            for severity in ('warnings', 'failures'):
+                for issue in record[severity]:
+                    print(f'  {severity[:-1]} {issue["code"]}: {issue["location"]}')
+        return 2 if record['failure_count'] else 0
+    if a.json:
+        print('--json goes with --lint')
+        return 2
     path = own_words_path(a.C) if a.here else words_path(a.C)
     if a.init:
         if path is None:
@@ -456,7 +594,7 @@ def _repository_argument(parser):
 def _command_environment(args, env=None):
     selected = getattr(args, 'C', None) is not None or bool(getattr(args, 'repos', None))
     offline = (args.command == 'check' and not args.live and not args.staged and args.directory is None
-               and args.destination is None and not args.json)
+               and args.destination is None)
     if not selected and not offline:
         return None
     if env is None:
@@ -521,8 +659,10 @@ def main(argv, *, standalone=False):
     how.add_argument('--directory', metavar='DIR', help='inspect this prepared directory, relative to the caller; '
                                                         'check readable spans in binary files too')
     c.add_argument('--destination', metavar='TARGET', help='with --directory: the publish target from the upload settings')
-    c.add_argument('--json', action='store_true', help='with --directory: one JSON result; exit 0 passed or 1 held '
-                                                       '(with a tree digest), 2 incomplete (null digest)')
+    c.add_argument('--expect-destination-id', metavar='ID', help='with --directory: require the previously approved destination identity')
+    c.add_argument('--expect-tree-digest', metavar='DIGEST', help='with --directory: require the previously approved tree-v1 digest')
+    c.add_argument('--json', action='store_true', help='one version 1 JSON result; exit 0 passed, 1 held, or 2 incomplete; '
+                                                       'directory results retain their tree digest contract')
     said = c.add_mutually_exclusive_group()
     said.add_argument('-m', dest='message', metavar='MESSAGE', help='with --staged: a commit message to read too')
     said.add_argument('-F', dest='file', metavar='FILE', help='with --staged: a commit message to read too, from a file')
@@ -575,6 +715,8 @@ def main(argv, *, standalone=False):
     i.add_argument('--update', action='store_true', help='the pre-push hook in place, and the commit hooks brought up '
                                                          'to date only where the repository has them: no commit check '
                                                          'is added (for moving repositories over to a new version)')
+    i.add_argument('--repair', action='store_true', help='rebuild the selected pinned runtime only from source with its exact digest; '
+                                                         'preserve the damaged copy and never upgrade')
     i.set_defaults(run=cmd_install)
     u = sub.add_parser('uninstall', help="restore the repository's own hooks; leave a configured core.hooksPath in place")
     _repository_argument(u)
@@ -585,6 +727,7 @@ def main(argv, *, standalone=False):
     s.add_argument('--release', metavar='REMOTE', help='check push readiness for this release endpoint, requiring '
                                                        'private-word patterns, the push hook, and enrolled chains; '
                                                        'a separate upload hook holds the release; exit 1 if unready')
+    s.add_argument('--json', action='store_true', help='one version 1 JSON health result, without repository paths or remote names')
     s.add_argument('repos', nargs='*', metavar='DIR', help='use each named repository instead of the inherited checkout')
     s.set_defaults(run=cmd_status)
     t = sub.add_parser('template', help="prepare the hooks for new repositories, preserving other tools' template hooks")
@@ -597,6 +740,8 @@ def main(argv, *, standalone=False):
     _repository_argument(w)
     w.add_argument('--init', action='store_true', help='make the word list, readable by you alone')
     w.add_argument('--here', action='store_true', help="with --init: make the repository's own list instead")
+    w.add_argument('--lint', action='store_true', help='validate policy, includes, expressions, and typed settings without printing them')
+    w.add_argument('--json', action='store_true', help='with --lint: one version 1 JSON validation result')
     w.set_defaults(run=cmd_words)
     h = sub.add_parser('hook', help="what git's hooks run: pre-push (refs on stdin), pre-commit, and commit-msg",
                        epilog="commit-msg checks the whole draft before Git's final cleanup, including comments "
@@ -612,13 +757,34 @@ def main(argv, *, standalone=False):
         a = p.parse_args(argv)
     except _UsageError as e:
         if argv[:1] == ['check'] and '--json' in argv:
-            return _directory_result(incomplete('invalid_arguments'), [], True)
+            if '--directory' in argv:
+                return _directory_result(incomplete('invalid_arguments'), [], True)
+            source = 'staged' if '--staged' in argv else 'preview' if '--live' in argv else 'history'
+            print(json.dumps(results.incomplete(source), sort_keys=True))
+            return 2
+        if argv[:1] == ['status'] and '--json' in argv:
+            entry = results.status_repository(reasons=('invalid_arguments',), complete=False)
+            print(json.dumps(results.status([entry], operational=True), sort_keys=True))
+            return 2
         parser = e.args[0]
         parser.print_usage(sys.stderr)
         print(f'{parser.prog}: invalid arguments; see --help', file=sys.stderr)
         return 2
     if not getattr(a, 'run', None):
         p.print_help()
+        return 2
+    recovery = a.command == 'extension' and a.action == 'stop'
+    explicit = [] if recovery else ([a.C] if getattr(a, 'C', None) is not None else [])
+    if any(not path or not os.path.isdir(path) for path in explicit):
+        if a.command == 'check' and a.json:
+            if a.directory is not None:
+                return _directory_result(incomplete('invalid_arguments'), [], True)
+            return _check_error(a, '', 'repository_unavailable')
+        if a.command == 'status' and a.json:
+            entry = results.status_repository(reasons=('repository_unavailable',), complete=False)
+            print(json.dumps(results.status([entry], operational=True), sort_keys=True))
+            return 2
+        print(f'{NAME}: the explicitly selected repository is not a directory', file=sys.stderr)
         return 2
     try:
         # The launcher owns its environment. An embedded caller runs a child only when Git needs different settings.
@@ -629,7 +795,24 @@ def main(argv, *, standalone=False):
             a.C = '.'
         return a.run(a)
     except (GitError, ListError) as e:
-        print(f'{NAME}: {e}', file=sys.stderr)
+        if getattr(a, 'json', False):
+            if a.command == 'check':
+                if a.directory is not None:
+                    return _directory_result(incomplete('policy_unavailable'), [], True)
+                print(json.dumps(results.incomplete(_check_source(a)), sort_keys=True))
+            elif a.command == 'status':
+                entry = results.status_repository(reasons=('policy_unavailable',), complete=False,
+                                                  policy_mode='unread')
+                print(json.dumps(results.status([entry], operational=True), sort_keys=True))
+            else:
+                print(f'{NAME}: {e}', file=sys.stderr)
+        else:
+            print(f'{NAME}: {e}', file=sys.stderr)
     except (OSError, UnicodeError):
-        print(f'{NAME}: the operation could not be completed', file=sys.stderr)
+        if getattr(a, 'json', False) and a.command == 'check':
+            if a.directory is not None:
+                return _directory_result(incomplete('policy_unavailable'), [], True)
+            print(json.dumps(results.incomplete(_check_source(a)), sort_keys=True))
+        else:
+            print(f'{NAME}: the operation could not be completed', file=sys.stderr)
     return 2

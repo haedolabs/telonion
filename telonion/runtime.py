@@ -14,7 +14,7 @@ _FILES = ('bin/telonion', 'bin/pushgate', 'LICENSE', 'brand/logo-32.png', 'docs/
           'telonion/ui/style.css', 'telonion/ui/page.html', 'telonion/ui/libre-franklin-400.woff2',
           'telonion/ui/libre-franklin-500.woff2')
 _MODULES = ('__init__', 'cli', 'content', 'credits', 'destinations', 'directory', 'extension', 'gui', 'hook',
-            'policy', 'preview', 'receipts', 'reveal', 'runtime', 'scan', 'verify')
+            'policy', 'preview', 'receipts', 'results', 'reveal', 'runtime', 'scan', 'verify')
 
 
 def _folder():
@@ -43,17 +43,21 @@ def verified(release):
     return matches(_folder() / release)
 
 
+def _populate(stage):
+    for name in (*_FILES, *(f'telonion/{module}.py' for module in _MODULES)):
+        path = stage / name
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes((_ROOT / name).read_bytes())
+        path.chmod(0o500 if name.startswith('bin/') else 0o400)
+    return tree_digest(stage)
+
+
 def pin():
     parent = _folder()
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent) as temp:
         stage = Path(temp) / 'runtime'
-        for name in (*_FILES, *(f'telonion/{module}.py' for module in _MODULES)):
-            path = stage / name
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            path.write_bytes((_ROOT / name).read_bytes())
-            path.chmod(0o500 if name.startswith('bin/') else 0o400)
-        release = tree_digest(stage)
+        release = _populate(stage)
         target = parent / release
         if not target.exists():
             try:
@@ -63,4 +67,35 @@ def pin():
                     raise
     if not verified(release):
         raise GitError('the pinned hook installation does not match its digest')
+    return release
+
+
+def repair(release):
+    """Rebuild exactly the selected runtime from a source with the same digest, preserving the damaged copy."""
+    if verified(release):
+        return release
+    parent = _folder()
+    target = parent / release
+    try:
+        with tempfile.TemporaryDirectory(dir=parent) as temp:
+            stage = Path(temp) / 'runtime'
+            if _populate(stage) != release:
+                raise GitError('the current source does not match the selected pinned release')
+            backup = None
+            if os.path.lexists(target):
+                backup = Path(tempfile.mkdtemp(prefix=release + '.damaged-', dir=parent))
+                backup.rmdir()
+                os.rename(target, backup)
+            try:
+                os.rename(stage, target)
+            except OSError:
+                if backup is not None and not os.path.lexists(target):
+                    os.rename(backup, target)
+                raise
+    except GitError:
+        raise
+    except OSError:
+        raise GitError('the selected pinned release could not be repaired') from None
+    if not verified(release):
+        raise GitError('the repaired pinned hook installation does not match its digest')
     return release

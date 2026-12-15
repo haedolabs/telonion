@@ -19,7 +19,13 @@ def inspection_record(source, remote, code, reasons, reading, policy, word_list_
                 approved_files=counts.get('approved_files', 0), ref_updates=counts.get('ref_updates', 0),
                 inspected=reading is not None, commits=counts.get('commits', 0),
                 added_lines=counts.get('lines', 0), new_names=counts.get('files', 0),
-                name_only=len(opaque), lfs=sum(kind == 'LFS' for _, _, _, kind in opaque))
+                name_only=len(opaque), lfs=sum(kind == 'LFS' for _, _, _, kind in opaque),
+                receiver_listing=counts.get('receiver_listing', 'not_used'),
+                finding_counts=counts.get('finding_counts') or
+                               {'private_word': len(counts.get('private', ())),
+                                'credential': len(counts.get('credentials', ())),
+                                'code_file': len(counts.get('code', ())),
+                                'credit_line': len(counts.get('credits', ()))})
 
 
 def receipt_folder(common):

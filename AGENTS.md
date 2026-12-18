@@ -39,6 +39,13 @@
 - Output is plain words with precise terms (commit, ref, remote, hook): one short summary for each run.
 - When a command, default, or rule changes, update every document that states it: `README.md`, `docs/reference.md`, this file, and the command's help.
 
+## Versions
+
+- `VERSION` in `telonion/__init__.py` is the version. Raise it whenever the package's behavior changes, before that change is pushed: the patch number for a fix or a speedup, the minor number for a new command, option, or rule. Several local commits can share one raise, made in the last of them. Tests and documentation alone need none.
+- Check that the number is free first: `git fetch --tags`, then no `vX.Y.Z` here or on the remote.
+- A release is the commit that raises the version, with a signed tag `vX.Y.Z` on it, and both are pushed together.
+- Installed hooks run this checkout unless they are pinned, so work on the code in a linked worktree and merge it when `bin/test` passes.
+
 ## Run the tests
 
     bin/test

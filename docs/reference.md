@@ -29,7 +29,7 @@ Before a commit, the pre-commit hook checks the staged additions (`git commit -a
 
 `telonion words --lint [--json]` validates required sources, UTF-8, includes, expressions and literal fallback, `publish-exact`, empty required policies, and typed settings. Duplicate includes and cycles are warnings because runtime reads each included file once. Invalid expressions retain their literal-fallback behavior and are warnings, not failures. Diagnostics name only the list and line. Warnings alone exit `0`; failures exit `2`.
 
-Large patches and length-framed Git object batches are streamed, and opaque blobs share batched readers. Address masking recognizes nonspace fields in linear passes. JSON inspections retain finding counts without retaining their excerpts. `benchmarks/run.py` reproduces the synthetic runtime, memory, subprocess-count, decision, and count comparisons; no timing threshold is part of the test suite.
+Large patches and length-framed Git object batches are streamed, and opaque blobs share batched readers. Address masking recognizes nonspace fields in linear passes. JSON inspections retain finding counts without retaining their excerpts. Push and commit hooks stop after 30 findings of one kind, once their hold is conclusive; their reports and receipts mark `finding_truncated`, and counts cover what was read. Offline and staged JSON inspections remain unlimited. `benchmarks/run.py` reproduces the synthetic runtime, memory, subprocess-count, decision, and count comparisons; no timing threshold is part of the test suite.
 
 ## Repository window and Local Models Hub
 

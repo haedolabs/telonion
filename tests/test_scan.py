@@ -1,9 +1,12 @@
 """The reading of a push: private words and credentials in every commit the remote does not hold, each on its own;
 the reading of the next commit; and the word lists, with the files they include."""
+import io
 import os
 import unittest
+from unittest.mock import patch
 
 from _helpers import TOKEN, Box
+from telonion import scan
 from telonion.scan import GitError, Words, credential_spans, fetched, own_words_path, read_commit, read_push, read_words
 
 WORDS = '# a note\npat\nsample\n\\bzephyr\\b\nproject-x\nallow: zephyr-free\nallow: sample\\.org/pat\n'
@@ -124,6 +127,196 @@ class PrivateWords(Box):
         os.makedirs(os.path.join(self.box, 'not-a-repo'))
         with self.assertRaises(GitError):
             read_push(os.path.join(self.box, 'not-a-repo'), ['HEAD'], [], Words.read(self.words_file))
+
+
+class TrackedBytes(io.BytesIO):
+    def __init__(self, data, truncate_large=False):
+        super().__init__(data)
+        self.large_reads, self.truncate_large = [], truncate_large
+
+    def read(self, size=-1):
+        if size > 64 * 1024:
+            self.large_reads.append(size)
+            if self.truncate_large:
+                return b''
+        return super().read(size)
+
+
+class FakeBatch:
+    def __init__(self, output):
+        self.stdin, self.stdout = io.BytesIO(), output
+        self.returncode, self.killed, self.waits = None, False, 0
+
+    def wait(self):
+        self.waits += 1
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed, self.returncode = True, -9
+
+
+class TagReading(Box):
+    def setUp(self):
+        super().setUp()
+        self.r = self.repo()
+        self.base = self.commit(self.r, {'a.txt': 'plain\n'})
+
+    def test_nested_lightweight_and_duplicate_tips_keep_tag_fields(self):
+        self.git(self.r, 'tag', 'lightweight')
+        self.git(self.r, 'tag', '-a', 'inner', '-m', 'inner message')
+        inner = self.head(self.r, 'refs/tags/inner')
+        self.git(self.r, 'tag', '-a', 'outer', '-m', 'outer message', inner)
+        outer = self.head(self.r, 'refs/tags/outer')
+        records = list(scan.tag_records(self.r, ['refs/tags/outer', outer, 'lightweight', self.base, inner]))
+        self.assertEqual([(oid, name, body) for oid, name, _, body in records],
+                         [(outer, 'outer', 'outer message\n'), (inner, 'inner', 'inner message\n')])
+        self.assertTrue(all(tagger.startswith('T <t@example.org> ') for _, _, tagger, _ in records))
+
+    def test_original_tag_objects_ignore_replacement_refs(self):
+        self.git(self.r, 'tag', '-a', 'original', '-m', 'original message')
+        original = self.head(self.r, 'refs/tags/original')
+        self.git(self.r, 'tag', '-a', 'replacement', '-m', 'replacement message')
+        replacement = self.head(self.r, 'refs/tags/replacement')
+        self.git(self.r, 'replace', original, replacement)
+        record, = scan.tag_records(self.r, [original])
+        self.assertEqual((record[0], record[1], record[3]), (original, 'original', 'original message\n'))
+
+    def test_non_commit_or_tag_targets_are_refused(self):
+        blob = self.head(self.r, 'HEAD:a.txt')
+        with self.assertRaisesRegex(GitError, 'other than a commit or a tag of a commit'):
+            list(scan.tag_records(self.r, [blob]))
+
+    def test_tag_messages_use_universal_newlines(self):
+        raw = (f'object {self.base}\n'
+               'type commit\n'
+               'tag release\n'
+               'tagger T <t@example.org> 0 +0000\n'
+               '\nrelease\rGenerated with Example\r').encode()
+        path = os.path.join(self.box, 'raw-tag')
+        with open(path, 'wb') as f:
+            f.write(raw)
+        oid = self.git(self.r, 'hash-object', '-w', '-t', 'tag', path).strip()
+        record, = scan.tag_records(self.r, [oid])
+        self.assertEqual(record[3], 'release\nGenerated with Example\n')
+
+    def test_unsupported_type_is_rejected_before_body_allocation(self):
+        blob = self.head(self.r, 'HEAD:a.txt')
+        output = TrackedBytes(f'{blob} blob {2 ** 63 - 1}\n'.encode(), truncate_large=True)
+        batch = FakeBatch(output)
+        with patch.object(scan, '_cat_file_batch', return_value=batch), self.assertRaises(GitError):
+            list(scan.tag_records(self.r, [blob]))
+        self.assertEqual(output.large_reads, [])
+        self.assertTrue(batch.killed)
+        self.assertEqual(batch.waits, 1)
+
+    def test_commit_body_is_discarded_in_bounded_chunks(self):
+        self.git(self.r, 'tag', '-a', 'v1', '-m', 'release')
+        oid = self.head(self.r, 'refs/tags/v1')
+        tag = self.git(self.r, 'cat-file', 'tag', oid).encode()
+        commit = b'x' * (256 * 1024)
+        framed = (f'{self.base} commit {len(commit)}\n'.encode() + commit + b'\n'
+                  + f'{oid} tag {len(tag)}\n'.encode() + tag + b'\n')
+        output = TrackedBytes(framed)
+        batch = FakeBatch(output)
+        with patch.object(scan, '_cat_file_batch', return_value=batch):
+            records = list(scan.tag_records(self.r, [self.base, oid]))
+        self.assertEqual([(oid, name) for oid, name, _, _ in records], [(oid, 'v1')])
+        self.assertEqual(output.large_reads, [])
+        self.assertFalse(batch.killed)
+
+    def test_sha256_abbreviation_is_canonicalized_in_one_batch(self):
+        repo = os.path.join(self.box, 'sha256')
+        os.makedirs(repo)
+        try:
+            self.git(repo, 'init', '-q', '-b', 'main', '--object-format=sha256')
+        except AssertionError:
+            self.skipTest('Git does not support SHA-256 repositories')
+        for key, value in (('user.email', 't@example.org'), ('user.name', 'T'), ('commit.gpgsign', 'false'),
+                           ('tag.gpgsign', 'false')):
+            self.git(repo, 'config', key, value)
+        self.commit(repo, {'a.txt': 'plain\n'})
+        self.git(repo, 'tag', '-a', 'release', '-m', 'release')
+        oid = self.head(repo, 'refs/tags/release')
+        prefix = oid[:40]
+        self.assertEqual(len(oid), 64)
+        calls = 0
+        real_git, real_batch = scan.git, scan._cat_file_batch
+
+        def counted_git(where, *args, **options):
+            nonlocal calls
+            if args and args[0] == 'cat-file':
+                calls += 1
+            return real_git(where, *args, **options)
+
+        def counted_batch(where):
+            nonlocal calls
+            calls += 1
+            return real_batch(where)
+
+        with patch.object(scan, 'git', counted_git), patch.object(scan, '_cat_file_batch', counted_batch):
+            records = list(scan.tag_records(repo, [prefix, oid]))
+        self.assertEqual([(oid, name) for oid, name, _, _ in records], [(oid, 'release')])
+        self.assertEqual(calls, 1)
+
+        for framed in (f'{prefix} ambiguous\n'.encode(), f'{self.base} tag 0\n\n'.encode()):
+            with self.subTest(framed=framed):
+                batch = FakeBatch(TrackedBytes(framed))
+                with patch.object(scan, '_cat_file_batch', return_value=batch), self.assertRaises(GitError):
+                    list(scan.tag_records(repo, [prefix]))
+                self.assertTrue(batch.killed)
+
+    def test_many_annotations_share_one_git_batch_process(self):
+        tags = []
+        for number in range(40):
+            name = f'v{number}'
+            self.git(self.r, 'tag', '-a', name, '-m', f'release {number}')
+            tags.append(self.head(self.r, f'refs/tags/{name}'))
+        calls = 0
+        real_git, real_batch = scan.git, scan._cat_file_batch
+
+        def counted_git(repo, *args, **options):
+            nonlocal calls
+            if args and args[0] == 'cat-file':
+                calls += 1
+            return real_git(repo, *args, **options)
+
+        def counted_batch(repo):
+            nonlocal calls
+            calls += 1
+            return real_batch(repo)
+
+        with patch.object(scan, 'git', counted_git), patch.object(scan, '_cat_file_batch', counted_batch):
+            records = list(scan.tag_records(self.r, tags))
+        self.assertEqual([name for _, name, _, _ in records], [f'v{n}' for n in range(40)])
+        self.assertEqual(calls, 1)
+
+    def test_incomplete_tag_object_stops_the_read(self):
+        self.git(self.r, 'tag', '-a', 'v1', '-m', 'release')
+        oid = self.head(self.r, 'refs/tags/v1')
+        body = self.git(self.r, 'cat-file', 'tag', oid).encode()
+        framed = f'{oid} tag {len(body)}\n'.encode() + body + b'\n'
+
+        class ShortBatch:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(framed[:-2])
+
+            def wait(self):
+                return 0
+
+            def poll(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        with patch.object(scan, '_cat_file_batch', return_value=ShortBatch()), self.assertRaises(GitError):
+            list(scan.tag_records(self.r, [oid]))
 
 
 class OwnList(Box):

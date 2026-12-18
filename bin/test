@@ -2,6 +2,7 @@
 """Run the tests on this Python and on Python 3.9, the oldest supported. Where the local-models hub is installed, the run
 takes its turn in the hub's heavy-run queue, and each suite says how long it took in earlier runs before it starts."""
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -57,7 +58,9 @@ def main():
         began = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="telonion-test-bin-") as commands:
             # Installed hooks select python3 from PATH, independently of the unittest process.
-            (Path(commands) / "python3").symlink_to(os.path.abspath(executable))
+            launcher = Path(commands) / "python3"
+            launcher.write_text(f'#!/bin/sh\nexec {shlex.join([os.path.abspath(executable)])} "$@"\n')
+            launcher.chmod(0o700)
             env = dict(os.environ, PATH=commands + os.pathsep + os.environ.get("PATH", os.defpath))
             result = subprocess.run([executable, "-B", "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT, env=env)
         hub_step(step, "--took", f"{time.monotonic() - began:.2f}", "--exit", str(result.returncode))

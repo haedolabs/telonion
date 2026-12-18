@@ -609,12 +609,74 @@ class Interpreter(Box):
         os.chmod(path, 0o755)
         return path
 
+    def link(self, target, *parts):
+        path = os.path.join(self.box, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(target, path)
+        return path
+
     def test_a_python3_inside_a_virtual_environment_is_passed_over(self):
         env = self.executable('app', 'venv', 'bin', 'python3')
         open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
         plain = self.executable('system', 'bin', 'python3')
         search = os.pathsep.join([os.path.dirname(env), os.path.dirname(plain)])
         self.assertEqual(hook.interpreter(search), plain)
+
+    def test_a_python3_link_into_a_virtual_environment_is_passed_over(self):
+        env = self.executable('app', 'venv', 'bin', 'python3')
+        open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
+        linked = self.link(env, 'links', 'python3')
+        plain = self.executable('system', 'bin', 'python3')
+        search = os.pathsep.join([os.path.dirname(linked), os.path.dirname(plain)])
+        self.assertEqual(hook.interpreter(search), plain)
+
+    def test_a_python3_link_through_a_linked_virtual_environment_is_passed_over(self):
+        system = self.executable('system', 'bin', 'python3')
+        env = self.link(system, 'app', 'venv', 'bin', 'python3')
+        open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
+        linked = self.link(env, 'links', 'python3')
+        plain = self.executable('fallback', 'bin', 'python3')
+        search = os.pathsep.join([os.path.dirname(linked), os.path.dirname(plain)])
+        self.assertEqual(hook.interpreter(search), plain)
+
+    def test_a_link_to_a_virtual_environment_bin_directory_is_passed_over(self):
+        env = self.executable('app', 'venv', 'bin', 'python3')
+        open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
+        self.link(os.path.dirname(env), 'tools')
+        plain = self.executable('fallback', 'bin', 'python3')
+        search = os.pathsep.join([os.path.join(self.box, 'tools'), os.path.dirname(plain)])
+        self.assertEqual(hook.interpreter(search), plain)
+
+    def test_relative_links_through_a_virtual_environment_are_passed_over(self):
+        system = self.executable('system', 'bin', 'python3')
+        env = os.path.join(self.box, 'app', 'venv', 'bin', 'python3')
+        linked = os.path.join(self.box, 'links', 'python3')
+        self.link(os.path.relpath(system, os.path.dirname(env)), 'app', 'venv', 'bin', 'python3')
+        open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
+        self.link(os.path.relpath(env, os.path.dirname(linked)), 'links', 'python3')
+        plain = self.executable('fallback', 'bin', 'python3')
+        search = os.pathsep.join([os.path.dirname(linked), os.path.dirname(plain)])
+        self.assertEqual(hook.interpreter(search), plain)
+
+    def test_a_virtual_environment_link_to_an_outside_python_is_passed_over(self):
+        plain = self.executable('system', 'bin', 'python3')
+        env = self.link(plain, 'app', 'venv', 'bin', 'python3')
+        open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
+        with patch.object(hook.sys, 'executable', '/usr/bin/python3'):
+            self.assertEqual(hook.interpreter(os.path.dirname(env)), '/usr/bin/python3')
+
+    def test_a_python3_link_outside_one_keeps_its_path(self):
+        versioned = self.executable('system', 'bin', 'python3.12')
+        linked = self.link(versioned, 'stable', 'bin', 'python3')
+        self.assertEqual(hook.interpreter(os.path.dirname(linked)), linked)
+
+    def test_a_link_cycle_is_not_a_virtual_environment(self):
+        first = os.path.join(self.box, 'cycle', 'first')
+        second = os.path.join(self.box, 'cycle', 'second')
+        os.makedirs(os.path.dirname(first))
+        os.symlink('second', first)
+        os.symlink('first', second)
+        self.assertFalse(hook._in_virtual_environment(first))
 
     def test_the_first_python3_outside_one_is_taken(self):
         first = self.executable('one', 'bin', 'python3')
@@ -632,6 +694,13 @@ class Interpreter(Box):
         open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
         with patch.object(hook.sys, 'executable', env):
             self.assertEqual(hook.interpreter(os.path.dirname(env)), '/usr/bin/python3')
+
+    def test_with_none_on_the_path_a_link_into_a_virtual_environment_is_not_chosen(self):
+        env = self.executable('app', 'venv', 'bin', 'python3')
+        open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
+        linked = self.link(env, 'links', 'python3')
+        with patch.object(hook.sys, 'executable', linked):
+            self.assertEqual(hook.interpreter(''), '/usr/bin/python3')
 
 
 if __name__ == '__main__':

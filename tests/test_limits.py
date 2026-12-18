@@ -1,0 +1,109 @@
+"""Bounded interactive findings, with exact unlimited reads retained for other callers."""
+import os
+import unittest
+from unittest.mock import patch
+
+from _helpers import Box
+from telonion import credits, hook, receipts, results
+from telonion.scan import FindingLimit, read_commit, read_push, read_words
+
+
+class FindingLimits(Box):
+    def setUp(self):
+        super().setUp()
+        self.words('quokka\n')
+        self.r = self.repo()
+        self.stage(self.r, {'notes.txt': ''.join(f'quokka {n}\n' for n in range(4))})
+
+    def assert_private_limit(self, reading):
+        self.assertEqual(len(reading['private']), 2)
+        self.assertEqual(reading['finding_counts']['private_word'], 2)
+        self.assertEqual(reading['finding_truncated'], ['private'])
+        self.assertNotIn('quokka 2', repr(reading))
+        self.assertEqual(results.inspection('staged', reading)['finding_truncated'], ['private_word'])
+
+    def test_staged_limit_is_conclusive_and_bounded(self):
+        with self.assertRaises(FindingLimit) as caught:
+            read_commit(self.r, read_words(self.r), finding_limit=2)
+        self.assert_private_limit(caught.exception.reading)
+
+    def test_push_limit_returns_the_same_partial_result_contract(self):
+        self.git(self.r, 'commit', '-qm', 'matches')
+        with self.assertRaises(FindingLimit) as caught:
+            read_push(self.r, ['HEAD'], [], read_words(self.r), tag_refs=(), finding_limit=2)
+        self.assert_private_limit(caught.exception.reading)
+        receipt = receipts.inspection_record('hook', 'origin', 1, {'private'}, caught.exception.reading,
+                                             'default', True)
+        self.assertEqual(receipt['finding_truncated'], ['private'])
+        self.assertEqual(results.from_receipt(receipt)['finding_truncated'], ['private_word'])
+
+    def test_unlimited_reads_keep_every_finding(self):
+        reading = read_commit(self.r, read_words(self.r))
+        self.assertEqual(len(reading['private']), 4)
+        self.assertEqual(reading['finding_counts']['private_word'], 4)
+        self.assertEqual(reading['finding_truncated'], [])
+        self.assertNotIn('finding_truncated', results.inspection('staged', reading))
+
+    def test_exact_limit_stops_before_a_clean_remainder(self):
+        message = 'quokka one\nquokka two\n' + 'clean\n' * 10000
+        with self.assertRaises(FindingLimit) as caught:
+            read_commit(self.r, read_words(self.r), staged=False, message=message, finding_limit=2)
+        self.assertEqual(caught.exception.reading['finding_truncated'], ['private'])
+
+    def test_limit_does_not_depend_on_retaining_excerpts(self):
+        with self.assertRaises(FindingLimit) as caught:
+            read_commit(self.r, read_words(self.r), staged=False, message='quokka one\nquokka two\n',
+                        collect=False, finding_limit=1)
+        reading = caught.exception.reading
+        self.assertEqual(reading['private'], [])
+        self.assertEqual(reading['finding_counts']['private_word'], 1)
+        self.assertEqual(reading['finding_truncated'], ['private'])
+
+    def test_credit_limit_accumulates_without_excerpt_collection(self):
+        repo = self.repo('credit-history')
+        self.commit(repo, {'clean.txt': 'clean\n'})
+        for _ in range(2):
+            self.git(repo, 'commit', '--allow-empty', '-qm', 'Generated with Example\n' * 20)
+        with self.assertRaises(FindingLimit) as caught:
+            read_push(repo, ['HEAD'], [], credit_check=credits.in_message, collect=False, finding_limit=30)
+        reading = caught.exception.reading
+        self.assertEqual(reading['finding_counts']['credit_line'], 30)
+        self.assertEqual(reading['finding_truncated'], ['credit'])
+
+    def test_partial_opaque_inventory_survives_an_early_hold(self):
+        os.remove(os.path.join(self.r, 'notes.txt'))
+        for number in range(4):
+            with open(os.path.join(self.r, f'asset-{number}.bin'), 'wb') as f:
+                f.write(b'\0quokka ' + str(number).encode() + b'\n')
+        self.git(self.r, 'add', '-A')
+        self.git(self.r, 'commit', '-qm', 'opaque matches')
+        with self.assertRaises(FindingLimit) as caught:
+            read_push(self.r, ['HEAD'], [], read_words(self.r), tag_refs=(), finding_limit=2)
+        self.assertEqual(len(caught.exception.reading['opaque']), 1)
+
+    def test_exact_credit_limit_does_not_claim_another_finding_exists(self):
+        self.git(self.r, 'config', 'telonion.holdCredits', 'true')
+        message = os.path.join(self.box, 'exact-message')
+        with open(message, 'w') as f:
+            f.write('Generated with Example\n' * 2)
+        with patch.object(hook, 'LIMIT', 2):
+            code, lines = hook.commit_hook('commit-msg', [message], repo=self.r)
+        self.assertEqual(code, 1)
+        self.assertNotIn('and more', '\n'.join(lines))
+
+    def test_commit_message_credits_and_output_stop_at_the_limit(self):
+        self.git(self.r, 'config', 'telonion.holdCredits', 'true')
+        message = os.path.join(self.box, 'message')
+        with open(message, 'w') as f:
+            f.write(''.join(f'Assisted-by: Example {n}\n' for n in range(4)))
+        with patch.object(hook, 'LIMIT', 2):
+            code, lines = hook.commit_hook('commit-msg', [message], repo=self.r)
+        self.assertEqual(code, 1)
+        output = '\n'.join(lines)
+        self.assertIn('commit message line 2', output)
+        self.assertNotIn('commit message line 3', output)
+        self.assertIn('inspection stopped at the finding limit', output)
+        self.assertEqual(len(credits.in_message('Generated by: one\nGenerated by: two\n', limit=1)), 1)
+
+if __name__ == '__main__':
+    unittest.main()

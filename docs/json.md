@@ -28,6 +28,7 @@ telonion check --live --json
 | `opaque_files` | Opaque path/object versions read. |
 | `approved_files` | Opaque versions approved for the selected release destination. |
 | `findings` | Counts for `private_word`, `credential`, `code_file`, and `credit_line`. |
+| `finding_truncated` | Optional reason-code array for categories that reached the interactive hook's finding limit. The hold is conclusive; counts cover the portion read. |
 | `receiver_listing` | `verified`, `fallback`, `last_fetch`, or `not_used`. |
 | `ref_updates` | Proposed updates, for a push preview. |
 | `destinations` | Preview only: an array of inspection objects, one per negotiated destination. The outer object aggregates their counts and reasons. |
@@ -68,4 +69,4 @@ The existing directory object is unchanged: `version`, `source` (`directory`), `
 
 ## Git receipt version 1 additions
 
-Existing receipt fields and storage rules are preserved. Receipts now also carry `receiver_listing` and `finding_counts` so a live JSON result can be produced from the same decision record. Directory receipts use the directory schema above and are unchanged.
+Existing receipt fields and storage rules are preserved. Receipts now also carry `receiver_listing` and `finding_counts` so a live JSON result can be produced from the same decision record. An interactive hold stopped at its finding limit also records `finding_truncated`. Directory receipts use the directory schema above and are unchanged.

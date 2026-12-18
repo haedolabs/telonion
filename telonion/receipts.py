@@ -25,7 +25,8 @@ def inspection_record(source, remote, code, reasons, reading, policy, word_list_
                                {'private_word': len(counts.get('private', ())),
                                 'credential': len(counts.get('credentials', ())),
                                 'code_file': len(counts.get('code', ())),
-                                'credit_line': len(counts.get('credits', ()))})
+                                'credit_line': len(counts.get('credits', ()))},
+                finding_truncated=counts.get('finding_truncated', []))
 
 
 def receipt_folder(common):

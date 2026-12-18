@@ -6,12 +6,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from functools import partial
 
 from . import NAME, count, credits, fingerprint, listed, runtime, short_path
 from .destinations import approved_files, destinations, endpoint, label, named_endpoint
 from .receipts import inspection_record, save_receipt
-from .scan import (OBJECT_ID, OLD, GitError, ListError, advertised, cleaner, config, env, git, own_words_path, present,
-                   read_commit, read_push, read_words, setting, typed_policy, words_path)
+from .scan import (OBJECT_ID, OLD, FindingLimit, GitError, ListError, advertised, cleaner, config, env, git,
+                   own_words_path, present, read_commit, read_push, read_words, setting, typed_policy, words_path)
 
 HOOKS = ('pre-push', 'pre-commit', 'commit-msg')
 MARK = 'Telonion pre-push hook'
@@ -19,7 +20,21 @@ CHAINED = 'pre-push.chained'                       # a repository's own pre-push
 TRANSFER_HOLD = 'the separate upload hook has no destination approval'
 LAUNCHER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'bin', 'telonion')
 def _in_virtual_environment(path):
-    return os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(path)), 'pyvenv.cfg'))
+    seen = set()
+    for _ in range(40):
+        path = os.path.abspath(path)
+        if path in seen:
+            return False
+        seen.add(path)
+        if any(os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(candidate)), 'pyvenv.cfg'))
+               for candidate in (path, os.path.realpath(path))):
+            return True
+        try:
+            target = os.readlink(path)
+        except OSError:
+            return False
+        path = target if os.path.isabs(target) else os.path.join(os.path.dirname(path), target)
+    return False
 
 
 def interpreter(search=None):
@@ -116,7 +131,9 @@ def _hits(r):
                               lambda h: f'a file that runs code on a host or on install: {h[0]}: {h[1]}'),
                              ('credit', r.get('credits', []), lambda h: f'{h[0]}: {h[1]} credits an assistant')):
         stops += [(kind, say(h)) for h in items[:LIMIT]]
-        if len(items) > LIMIT:
+        if kind in r.get('finding_truncated', ()):
+            stops.append((kind, 'inspection stopped at the finding limit; later content was not read'))
+        elif len(items) > LIMIT:
             stops.append((kind, f'... and {len(items) - LIMIT} more'))
     return stops
 
@@ -164,9 +181,12 @@ def _read_updates(repo, refs, remote, url, words, stops, notes):
             stop = []
             receiver_listing = 'fallback'
             notes.append('could not list the remote refs; the full outgoing history was read')
-    reading = read_push(repo, tips, stop, words, setting(repo, 'allowCode', both=True), tag_refs=(), ref_names=names,
-                        credit_check=credits.in_message if credits.on(repo) else None,
-                        advertised_objects=advertised_objects)
+    try:
+        reading = read_push(repo, tips, stop, words, setting(repo, 'allowCode', both=True), tag_refs=(), ref_names=names,
+                            credit_check=partial(credits.in_message, limit=LIMIT) if credits.on(repo) else None,
+                            advertised_objects=advertised_objects, finding_limit=LIMIT)
+    except FindingLimit as limit:
+        reading = limit.reading
     reading['ref_updates'] = len(refs.splitlines())
     reading['receiver_listing'] = receiver_listing
     return reading
@@ -334,16 +354,22 @@ def commit_hook(name, argv, repo=None, first=None):
     r = None
     try:
         if name == 'pre-commit':
-            r = read_commit(repo, words)
+            r = read_commit(repo, words, finding_limit=LIMIT)
         else:
             if not argv:
                 raise OSError('git named no message file')
             # Git does not pass its effective cleanup options to commit-msg. Check the whole draft.
             with open(argv[0], encoding='utf-8', errors='replace') as f:
                 message = f.read()
-            r = read_commit(repo, words, staged=False, message=message)
+            r = read_commit(repo, words, staged=False, message=message, finding_limit=LIMIT)
             if credits.on(repo):
-                r['credits'] = credits.in_message(message)
+                found_credits = credits.in_message(message, limit=LIMIT)
+                if len(found_credits) >= LIMIT:
+                    r['finding_truncated'] = sorted(set(r['finding_truncated']) | {'credit'})
+                r['credits'] = found_credits
+                r['finding_counts']['credit_line'] = len(found_credits)
+    except FindingLimit as limit:
+        r = limit.reading
     except GitError as e:
         stops.append(('error', f'could not read what the commit adds: {e}'))
     except OSError:

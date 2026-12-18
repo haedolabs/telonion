@@ -22,9 +22,15 @@ def _kind(line):
             else 'a "Generated" line')
 
 
-def in_message(text, where='commit message'):
-    """[(where, what)] for each credit line in `text`."""
-    return [(f'{where} line {n}', _kind(line)) for n, line in enumerate(text.split('\n'), 1) if CREDIT.match(line)]
+def in_message(text, where='commit message', limit=None):
+    """[(where, what)] for credit lines, optionally only the first `limit`."""
+    found = []
+    for n, line in enumerate(text.split('\n'), 1):
+        if CREDIT.match(line):
+            found.append((f'{where} line {n}', _kind(line)))
+            if limit is not None and len(found) >= limit:
+                break
+    return found
 
 
 def in_push(repo, tips, stop=()):

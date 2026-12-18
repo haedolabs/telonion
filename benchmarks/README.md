@@ -1,6 +1,6 @@
 # Synthetic benchmarks
 
-`run.py` measures address masking, an ordinary incremental commit, a first push, 24 commits, a 1 MiB minified line, and mixed binary files. It uses temporary repositories and a fictional private term, and records runtime, Python peak allocation, Git subprocess count, inspection counts, and decisions. No timing threshold is part of the unit suite.
+`run.py` measures address masking, an ordinary incremental commit, a first push, 24 commits, a 1 MiB minified line, mixed binary files, and 40 annotated tags sharing one commit. It uses temporary repositories and a fictional private term, and records runtime, Python peak allocation, Git subprocess count, inspection counts, and decisions. No timing threshold is part of the unit suite.
 
 ```bash
 python3 benchmarks/run.py --output benchmarks/after.json

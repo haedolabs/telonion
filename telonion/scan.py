@@ -31,6 +31,13 @@ class GitError(RuntimeError):
     """A git command failed: what it was reading is unknown, so it is never a clean reading."""
 
 
+class FindingLimit(RuntimeError):
+    """A conclusive interactive hold, carrying the partial reading at its finding limit."""
+    def __init__(self, reading):
+        super().__init__('interactive finding limit reached')
+        self.reading = reading
+
+
 def git(repo, *args, stdin=None, timeout=None, env=None, binary=False, with_stderr=False):
     """Git's output, optionally with stderr for verification. Never relay Git's diagnostics."""
     io = dict(input=stdin) if stdin is not None else dict(stdin=subprocess.DEVNULL)
@@ -677,14 +684,22 @@ class _Reading:
     """What a reading finds, each hit once, with its place and its text masked. New files that run code on a host or
     on install are looked for only when `allow_code` is given (the paths a repository allows), as for a push."""
 
-    def __init__(self, words, allow_code=None, credit_check=None, collect=True):
+    def __init__(self, words, allow_code=None, credit_check=None, collect=True, finding_limit=None):
         self.words, self.clean, self.seen = words, cleaner(words), set()
         self.clean_path = lru_cache(maxsize=1)(self.clean)
         self.allow_code = None if allow_code is None else list(allow_code)
         self.credit_check, self.collect = credit_check, collect
+        self.finding_limit = finding_limit
+        self.truncated = set()
         self.credits = []
         self.private, self.credentials, self.code = [], [], []
         self.counts = dict(private_word=0, credential=0, code_file=0, credit_line=0)
+
+    def _at_limit(self, kind):
+        count_name = dict(private='private_word', credential='credential', code='code_file', credit='credit_line')[kind]
+        if self.finding_limit is not None and self.counts[count_name] >= self.finding_limit:
+            self.truncated.add(kind)
+            raise FindingLimit(self.finish())
 
     def look(self, where, text, key, *, withhold=False):
         private = self.words is not None and ('p', key) not in self.seen and self.words.spans(text)
@@ -699,11 +714,13 @@ class _Reading:
             self.counts['private_word'] += 1
             if self.collect:
                 self.private.append((where, excerpt))
+            self._at_limit('private')
         if credential:
             self.seen.add(('c', key))
             self.counts['credential'] += 1
             if self.collect:
                 self.credentials.append((where, what, excerpt))
+            self._at_limit('credential')
 
     def look_name(self, where, name):
         """A file that is added or renamed: its name, and what the name says it holds or does."""
@@ -714,11 +731,13 @@ class _Reading:
             if self.collect:
                 self.credentials.append((self.clean(where), 'a file that holds keys by its name',
                                          _excerpt(self.clean(name))))
+            self._at_limit('credential')
         if unapproved_code(name, self.allow_code) and ('r', name) not in self.seen:
             self.seen.add(('r', name))
             self.counts['code_file'] += 1
             if self.collect:
                 self.code.append((self.clean(where), _excerpt(self.clean(name))))
+            self._at_limit('code')
 
     def look_message(self, where, body, key):
         inside_key = False
@@ -727,9 +746,16 @@ class _Reading:
             self.look(where, line, (*key, line), withhold=withhold)
         if self.credit_check is not None:
             found = self.credit_check(body, f'{self.clean(where)} message')
+            overflow = (self.finding_limit is not None
+                        and self.counts['credit_line'] + len(found) >= self.finding_limit)
+            if overflow:
+                found = found[:self.finding_limit - self.counts['credit_line']]
+                self.truncated.add('credit')
             self.counts['credit_line'] += len(found)
             if self.collect:
                 self.credits.extend(found)
+            if overflow:
+                raise FindingLimit(self.finish())
 
 
 def _walk(patch, on_line, on_name):
@@ -937,7 +963,7 @@ def _binary_blobs(repo, objects, sizes):
     return binary
 
 
-def _inspect_blobs(repo, pending, found):
+def _inspect_blobs(repo, pending, found, inspected=None):
     """Inspect opaque blobs in one length-framed Git process rather than one process per file."""
     if not pending:
         return
@@ -959,6 +985,8 @@ def _inspect_blobs(repo, pending, found):
                 _, size = scan_stream(stream, visit, length=expected_size)
                 if size != expected_size or stream.read(1) != b'\n':
                     raise GitError('a changed file was not read in full')
+                if inspected is not None:
+                    inspected(oid)
         if process.wait():
             raise GitError('a changed file could not be read')
     except BaseException:
@@ -1017,7 +1045,7 @@ def file_versions(repo, found, *diff, feed=None, rename_commits=(), on_line=None
     candidates = {oid for path, oid in versions.keys() - binary - submodules if not OPAQUE_NAME.search(path)}
     binary_content = _binary_blobs(repo, candidates - pointers, sizes)
     inspected = set()
-    opaque, pending = {}, {}
+    opaque, pending, by_oid = {}, {}, {}
     for key, sha in versions.items():
         path, oid = key
         if oid in pointers:
@@ -1032,8 +1060,16 @@ def file_versions(repo, found, *diff, feed=None, rename_commits=(), on_line=None
         if kind != 'submodule' and oid not in inspected:
             pending[oid] = (sizes[oid], (sha[:7] + ' ' if sha else '') + safe_path, path)
             inspected.add(oid)
-        opaque[key] = (safe_path, fingerprint(path, oid), sha, kind)
-    _inspect_blobs(repo, pending, found)
+        version = (safe_path, fingerprint(path, oid), sha, kind)
+        opaque[key] = version
+        by_oid.setdefault(oid, []).append(version)
+    found.opaque = []
+
+    def inspected_version(oid):
+        found.opaque.extend(by_oid[oid])
+
+    _inspect_blobs(repo, pending, found, inspected_version)
+    found.opaque = list(opaque.values())
     if rename_commits:
         rename_feed = ''.join(s + '\n' for s in rename_commits).encode('ascii') if feed is not None else None
         for sha, path, before, after in _binary_renames(repo, diff, rename_feed):
@@ -1082,29 +1118,76 @@ def _binary_renames(repo, diff, feed):
 
 
 def tag_records(repo, tips):
-    """Yield the ID, name, tagger, and message of each actual tag object, including a tag of another tag."""
-    seen = set()
-    for tip in tips:
-        oid = tip
-        if not OBJECT_ID.fullmatch(oid):           # an offline tip can name a tag also selected by its object ID
-            oid = git(repo, 'rev-parse', '--verify', '--end-of-options', tip).strip()
-        while oid not in seen:
-            seen.add(oid)
-            kind = git(repo, 'cat-file', '-t', oid).strip()
-            if kind == 'commit':
-                break
-            if kind != 'tag':
-                raise GitError('the push names an object other than a commit or a tag of a commit')
-            headers, _, body = git(repo, 'cat-file', 'tag', oid).partition('\n\n')
-            fields = dict(line.split(' ', 1) for line in headers.splitlines() if ' ' in line)
-            if not OBJECT_ID.fullmatch(fields.get('object', '')) or 'tag' not in fields:
+    """Yield each actual tag object's ID, name, tagger, and message through one original-object batch stream."""
+    tips = list(tips)
+    if not tips:
+        return
+    try:
+        process = _cat_file_batch(repo)
+    except OSError:
+        raise GitError('git could not be started') from None
+    try:
+        with process.stdin, process.stdout:
+            seen = set()
+            for tip in tips:
+                oid = tip
+                if not OBJECT_ID.fullmatch(oid):   # an offline tip can name a tag also selected by its object ID
+                    oid = git(repo, 'rev-parse', '--verify', '--end-of-options', tip).strip()
+                if not OBJECT_ID.fullmatch(oid):
+                    raise GitError('a tag could not be read')
+                while oid not in seen:
+                    name = oid.encode('ascii')
+                    process.stdin.write(name + b'\n')
+                    process.stdin.flush()
+                    header = process.stdout.readline(128).split()
+                    if (len(header) != 3 or not _RAW_OID.fullmatch(header[0]) or not header[0].startswith(name)
+                            or not header[2].isdigit()):
+                        raise GitError('a tag could not be read')
+                    full = header[0].decode('ascii')
+                    kind = header[1]
+                    if kind not in (b'commit', b'tag'):
+                        raise GitError('the push names an object other than a commit or a tag of a commit')
+                    size = int(header[2])
+                    raw = None
+                    if kind == b'tag':
+                        raw = process.stdout.read(size)
+                        if len(raw) != size:
+                            raise GitError('a tag object was not read in full')
+                    else:
+                        remaining = size
+                        while remaining:
+                            chunk = process.stdout.read(min(remaining, 64 * 1024))
+                            if not chunk:
+                                raise GitError('a tag object was not read in full')
+                            remaining -= len(chunk)
+                    if process.stdout.read(1) != b'\n':
+                        raise GitError('a tag object was not read in full')
+                    if full in seen:
+                        break
+                    seen.add(full)
+                    if kind == b'commit':
+                        break
+                    text = raw.decode('utf-8', 'replace').replace('\r\n', '\n').replace('\r', '\n')
+                    headers, _, body = text.partition('\n\n')
+                    fields = dict(line.split(' ', 1) for line in headers.splitlines() if ' ' in line)
+                    if not OBJECT_ID.fullmatch(fields.get('object', '')) or 'tag' not in fields:
+                        raise GitError('a tag could not be read')
+                    yield full, fields['tag'], fields.get('tagger', ''), body
+                    oid = fields['object']
+            process.stdin.close()
+            if process.stdout.read(1) or process.wait():
                 raise GitError('a tag could not be read')
-            yield oid, fields['tag'], fields.get('tagger', ''), body
-            oid = fields['object']
+    except BaseException as error:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        if isinstance(error, OSError):
+            raise GitError('a tag could not be read') from None
+        raise
 
 
 def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref_names=(), *, credit_check=None,
-              advertised_objects=(), collect=True):
+              advertised_objects=(), collect=True, finding_limit=None):
     """What a push of `tips` makes public beyond the commits under `stop`, read against `words` (a Words, or None when
     there is no list) and the credential formats.
 
@@ -1117,7 +1200,17 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
     -> {commits, lines, files, private: [(where, excerpt)], credentials: [(where, what, excerpt)],
         code: [(where, name)], opaque: [(masked path, version fingerprint, commit, kind)]}. Git errors stop the read."""
     tips = list(tips)
-    found, out, names = _Reading(words, allow_code, credit_check, collect), dict(commits=0, lines=0, files=0), set()
+    found, out, names = (_Reading(words, allow_code, credit_check, collect, finding_limit),
+                         dict(commits=0, lines=0, files=0), set())
+    found.opaque = []
+
+    def result():
+        if credit_check is not None:
+            out['credits'] = found.credits
+        return dict(out, private=found.private, credentials=found.credentials, code=found.code,
+                    opaque=found.opaque, finding_counts=found.counts, finding_truncated=sorted(found.truncated))
+
+    found.finish = result
 
     def added(sha, path, n, text, withhold):
         out['lines'] += 1
@@ -1130,7 +1223,6 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
         found.look_name(f'{sha[:7]} new file', name)
 
     shas = commits(repo, tips, stop)
-    opaque = []
     if shas:
         diff = ('diff-tree', '--stdin', '--root', '-m')
         feed = ''.join(s + '\n' for s in shas).encode('ascii')
@@ -1144,7 +1236,7 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
             found.look(f'commit {short} author', author, ('author', author))
             found.look(f'commit {short} committer', committer, ('committer', committer))
             found.look_message(f'commit {short}', body, ('message', oid))
-        opaque = file_versions(repo, found, *diff, feed=feed, rename_commits=renamed, on_line=added)
+        file_versions(repo, found, *diff, feed=feed, rename_commits=renamed, on_line=added)
     tag_tips = tips + list(tag_refs or ())
     if tag_refs is None and shas:                   # an offline estimate includes tags that might follow these commits
         sent = set(shas)
@@ -1163,10 +1255,7 @@ def read_push(repo, tips, stop=(), words=None, allow_code=(), tag_refs=None, ref
         found.look_message(where, body, ('tag', oid))
     for ref in ref_names:
         found.look('ref on the remote', ref, ('ref', ref))
-    if credit_check is not None:
-        out['credits'] = found.credits
-    return dict(out, private=found.private, credentials=found.credentials, code=found.code,
-                 opaque=opaque, finding_counts=found.counts)
+    return result()
 
 
 # What the next commit adds.
@@ -1187,7 +1276,7 @@ def _unborn_head(repo):
     return exists.returncode == 1
 
 
-def read_commit(repo, words=None, staged=True, message=None, collect=True):
+def read_commit(repo, words=None, staged=True, message=None, collect=True, finding_limit=None):
     """What the next commit adds, read against `words` (a Words, or None when there is no list) and the credential
     formats. With `staged`: the lines the index adds to HEAD (to nothing, before the first commit), the names of the
     files it adds or renames, and the author and committer the commit would carry (git var). With `message`: the
@@ -1195,7 +1284,13 @@ def read_commit(repo, words=None, staged=True, message=None, collect=True):
 
     -> {lines, files, private: [(where, excerpt)], credentials: [(where, what, excerpt)]}, every text masked.
     GitError when a git command fails: never a clean reading."""
-    found, out, names = _Reading(words, collect=collect), dict(lines=0, files=0), set()
+    found, out, names = _Reading(words, collect=collect, finding_limit=finding_limit), dict(lines=0, files=0), set()
+
+    def result():
+        return dict(out, private=found.private, credentials=found.credentials,
+                    finding_counts=found.counts, finding_truncated=sorted(found.truncated))
+
+    found.finish = result
 
     def added(sha, path, n, text, withhold):
         out['lines'] += 1
@@ -1222,4 +1317,4 @@ def read_commit(repo, words=None, staged=True, message=None, collect=True):
             found.look(who, ident, (who, ident))
     if message is not None:
         found.look_message('commit message', message, ('message',))
-    return dict(out, private=found.private, credentials=found.credentials, finding_counts=found.counts)
+    return result()

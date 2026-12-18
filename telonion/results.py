@@ -37,6 +37,8 @@ def inspection(source, reading=None, *, policy_mode='default', word_list_availab
                   receiver_listing=receiver_listing)
     if 'ref_updates' in reading:
         result['ref_updates'] = reading['ref_updates']
+    if reading.get('finding_truncated'):
+        result['finding_truncated'] = sorted(reason(value) for value in reading['finding_truncated'])
     return result
 
 
@@ -50,7 +52,8 @@ def from_receipt(record):
     complete = bool(record.get('inspected')) and 'inspection_incomplete' not in reasons
     reading = dict(commits=record.get('commits', 0), lines=record.get('added_lines', 0),
                    files=record.get('new_names', 0), opaque=[None] * record.get('name_only', 0),
-                   approved_files=record.get('approved_files', 0), ref_updates=record.get('ref_updates', 0))
+                   approved_files=record.get('approved_files', 0), ref_updates=record.get('ref_updates', 0),
+                   finding_truncated=record.get('finding_truncated', ()))
     result = inspection(record.get('source', 'preview'), reading,
                         policy_mode=record.get('policy', 'unread'),
                         word_list_available=record.get('word_list_loaded', False), reasons=reasons,
@@ -84,6 +87,9 @@ def combine(source, inspections):
                   destinations=inspections)
     if any('ref_updates' in item for item in inspections):
         result['ref_updates'] = sum(item.get('ref_updates', 0) for item in inspections)
+    truncated = sorted(set().union(*(set(item.get('finding_truncated', ())) for item in inspections)))
+    if truncated:
+        result['finding_truncated'] = truncated
     return result
 
 

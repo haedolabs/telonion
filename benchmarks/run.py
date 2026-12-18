@@ -52,6 +52,11 @@ def scenario(repo, name, env):
         files['readable.txt'] = 'ordinary text\n'
         commit(repo, files, 'mixed', env)
         return ['HEAD'], [base]
+    if name == 'annotated-tags':
+        commit(repo, {'notes.txt': 'release\n'}, 'release', env)
+        for number in range(40):
+            git(repo, 'tag', '-a', f'v{number}', '-m', f'release {number}', env=env)
+        return ['HEAD'], []
     raise ValueError(name)
 
 
@@ -79,7 +84,7 @@ def address_results(scan):
 def git_results(scan, source):
     results = []
     real_git = shutil.which('git')
-    for name in ('ordinary', 'first-push', 'history', 'minified', 'mixed-binary'):
+    for name in ('ordinary', 'first-push', 'history', 'minified', 'mixed-binary', 'annotated-tags'):
         with tempfile.TemporaryDirectory(prefix='telonion-benchmark-') as folder:
             root = Path(folder)
             repo = root / 'repo'

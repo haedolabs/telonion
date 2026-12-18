@@ -745,7 +745,8 @@ def main(argv, *, standalone=False):
     w.set_defaults(run=cmd_words)
     h = sub.add_parser('hook', help="what git's hooks run: pre-push (refs on stdin), pre-commit, and commit-msg",
                        epilog="commit-msg checks the whole draft before Git's final cleanup, including comments "
-                              "and text below the scissors line.")
+                              "and text below the scissors line. A conclusive interactive hold stops after 30 "
+                              "findings of one kind and reports truncated counts.")
     h.add_argument('--as', dest='kind', choices=HOOKS, default='pre-push', help='which hook git runs (default: pre-push)')
     h.add_argument('--first', metavar='HOOK', help="the repository's own hook; push destination and transfer checks take precedence")
     h.add_argument('--preview-output', help=argparse.SUPPRESS)

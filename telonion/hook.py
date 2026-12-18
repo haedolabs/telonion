@@ -128,9 +128,11 @@ def _lists(repo):
 
 def _hits(r):
     """A reading's hits as stops, (kind, words): LIMIT of each kind listed, and the rest counted."""
+    # Every line is masked again before it is printed. The kind stands in parentheses because "a GitHub token: PLACE"
+    # reads as a value given to a secret name, which masks the place.
     stops = []
     for kind, items, say in (('private', r['private'], lambda h: f'private word: {h[0]}: {h[1]}'),
-                             ('credential', r['credentials'], lambda h: f'{h[1]}: {h[0]}: {h[2]}'),
+                             ('credential', r['credentials'], lambda h: f'credential ({h[1]}): {h[0]}: {h[2]}'),
                              ('code', r.get('code', []),
                               lambda h: f'a file that runs code on a host or on install: {h[0]}: {h[1]}'),
                              ('credit', r.get('credits', []), lambda h: f'{h[0]}: {h[1]} credits an assistant')):
@@ -355,7 +357,7 @@ def commit_hook(name, argv, repo=None, first=None):
     words, stops, more = _lists(repo)
     if stops:
         return 1, [f'{NAME}: the commit is stopped', *('  ' + reason for _, reason in stops)]
-    r = None
+    r = found_credits = None
     try:
         if name == 'pre-commit':
             r = read_commit(repo, words, finding_limit=LIMIT)
@@ -365,13 +367,9 @@ def commit_hook(name, argv, repo=None, first=None):
             # Git does not pass its effective cleanup options to commit-msg. Check the whole draft.
             with open(argv[0], encoding='utf-8', errors='replace') as f:
                 message = f.read()
-            r = read_commit(repo, words, staged=False, message=message, finding_limit=LIMIT)
             if credits.on(repo):
                 found_credits = credits.in_message(message, limit=LIMIT)
-                if len(found_credits) >= LIMIT:
-                    r['finding_truncated'] = sorted(set(r['finding_truncated']) | {'credit'})
-                r['credits'] = found_credits
-                r['finding_counts']['credit_line'] = len(found_credits)
+            r = read_commit(repo, words, staged=False, message=message, finding_limit=LIMIT)
     except FindingLimit as limit:
         r = limit.reading
     except GitError as e:
@@ -379,6 +377,11 @@ def commit_hook(name, argv, repo=None, first=None):
     except OSError:
         stops.append(('error', 'could not read the commit message'))
     if r:
+        if found_credits is not None:
+            if len(found_credits) >= LIMIT:
+                r['finding_truncated'] = sorted(set(r['finding_truncated']) | {'credit'})
+            r['credits'] = found_credits
+            r['finding_counts']['credit_line'] = len(found_credits)
         stops += _hits(r)
         notes += more
     if not stops:

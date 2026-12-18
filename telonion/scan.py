@@ -689,7 +689,7 @@ class _Reading:
         self.clean_path = lru_cache(maxsize=1)(self.clean)
         self.allow_code = None if allow_code is None else list(allow_code)
         self.credit_check, self.collect = credit_check, collect
-        self.finding_limit = finding_limit
+        self.finding_limit = None if finding_limit is None else max(1, finding_limit)
         self.truncated = set()
         self.credits = []
         self.private, self.credentials, self.code = [], [], []
@@ -748,10 +748,8 @@ class _Reading:
         self._stop_at_limit()
 
     def look_message(self, where, body, key):
-        inside_key = False
-        for line in body.split('\n'):
-            withhold, inside_key = _key_line(line, inside_key)
-            self.look(where, line, (*key, line), withhold=withhold)
+        # Credit lines are recorded first, so that another kind's limit in this message does not hide them.
+        overflow = False
         if self.credit_check is not None:
             found = self.credit_check(body, f'{self.clean(where)} message')
             overflow = (self.finding_limit is not None
@@ -762,8 +760,12 @@ class _Reading:
             self.counts['credit_line'] += len(found)
             if self.collect:
                 self.credits.extend(found)
-            if overflow:
-                raise FindingLimit(self.finish())
+        inside_key = False
+        for line in body.split('\n'):
+            withhold, inside_key = _key_line(line, inside_key)
+            self.look(where, line, (*key, line), withhold=withhold)
+        if overflow:
+            raise FindingLimit(self.finish())
 
 
 def _walk(patch, on_line, on_name):

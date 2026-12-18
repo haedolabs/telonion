@@ -135,7 +135,7 @@ Telonion masks paths, tag names, and remote labels before adding them to diagnos
 
 ```
 private word: 3441baa notes/plan.md:4: the [private] notes
-a GitHub token: 3441baa conf.py:1: [credential]
+credential (a GitHub token): 3441baa conf.py:1: [credential]
 ```
 
 ## The word list

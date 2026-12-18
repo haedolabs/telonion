@@ -77,7 +77,7 @@ class FindingLimits(Box):
             code, lines = hook.commit_hook('pre-commit', [], repo=self.r)
         output = '\n'.join(lines)
         self.assertEqual(code, 1)
-        self.assertIn('  a GitHub ', output)
+        self.assertIn('credential (a GitHub token): notes.txt:2: [private] [credential]', output)
         self.assertIn('A credential belongs in no commit', output)
         self.assertNotIn('notes.txt:3', output)
         self.assertNotIn(TOKEN, output)
@@ -91,6 +91,37 @@ class FindingLimits(Box):
         reading = caught.exception.reading
         self.assertEqual(reading['finding_counts']['private_word'], 1)
         self.assertEqual(reading['finding_counts']['credential'], 1)
+
+    def test_a_message_line_that_reaches_one_limit_keeps_its_credit(self):
+        repo = self.repo('credited')
+        self.commit(repo, {'clean.txt': 'clean\n'}, message='Generated with quokka\nquokka later')
+        with self.assertRaises(FindingLimit) as caught:
+            read_push(repo, ['HEAD'], [], read_words(repo), credit_check=credits.in_message, finding_limit=1)
+        reading = caught.exception.reading
+        self.assertEqual(reading['finding_counts']['private_word'], 1)
+        self.assertEqual(reading['finding_counts']['credit_line'], 1)
+        self.assertEqual(len(reading['credits']), 1)
+        self.assertEqual(reading['finding_truncated'], ['credit', 'private'])
+
+    def test_the_message_hook_reports_a_credit_when_private_words_reach_the_limit(self):
+        self.git(self.r, 'config', 'telonion.holdCredits', 'true')
+        message = os.path.join(self.box, 'credited-message')
+        with open(message, 'w') as f:
+            f.write('quokka\nGenerated with Example\n')
+        with patch.object(hook, 'LIMIT', 1):
+            code, lines = hook.commit_hook('commit-msg', [message], repo=self.r)
+        output = '\n'.join(lines)
+        self.assertEqual(code, 1)
+        self.assertIn('private word: commit message', output)
+        self.assertIn('commit message line 2', output)
+
+    def test_a_limit_below_one_still_needs_a_finding(self):
+        os.remove(os.path.join(self.r, 'notes.txt'))
+        self.stage(self.r, {'clean.txt': 'clean\n'})
+        self.git(self.r, 'add', '-A')
+        reading = read_commit(self.r, read_words(self.r), finding_limit=0)
+        self.assertEqual(reading['finding_truncated'], [])
+        self.assertEqual(reading['finding_counts']['private_word'], 0)
 
     def test_credit_limit_accumulates_without_excerpt_collection(self):
         repo = self.repo('credit-history')

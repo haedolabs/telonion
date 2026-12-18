@@ -175,7 +175,7 @@ class Commit(Box):
         self.stage(self.r, {'e.txt': f'{TOKEN}\n'})
         code, out = self.pre_commit()
         self.assertEqual(code, 1, out)
-        self.assertIn('a GitHub token: e.txt:1: [credential]', out)
+        self.assertIn('credential (a GitHub token): e.txt:1: [credential]', out)
         self.assertNotIn(TOKEN, out)
 
     def test_a_new_file_that_runs_code_waits_for_the_push(self):
@@ -192,7 +192,7 @@ class Commit(Box):
                 code, out = self.commit_msg(message)
                 self.assertEqual(code, 1, out)
                 self.assertIn('# [private] in a comment', out)
-                self.assertIn('a GitHub token: commit message: [credential]', out)
+                self.assertIn('credential (a GitHub token): commit message: [credential]', out)
                 self.assertIn('commit message line 5: an Assisted-by line', out)
                 self.assertNotIn('zephyr', out)
                 self.assertNotIn(TOKEN, out)
@@ -598,6 +598,44 @@ class Install(Box):
     def test_not_a_repository(self):
         self.assertEqual(hook.state(self.box)['hook'], 'not a repository')
         self.assertFalse(hook.install(self.box)[0])
+
+
+class Places(Box):
+    """Every hit names where it is, whatever the kind of credential and however long the path."""
+    KINDS = {'a GitHub token': TOKEN, 'an npm token': 'np' + 'm_' + 'A1b2C3' * 6,
+             'a Hugging Face token': 'h' + 'f_' + 'A1b2C3' * 6, 'a Slack token': 'xox' + 'b-' + '1234567890ab',
+             'an Anthropic API key': 'sk-' + 'ant-' + 'A1b2' * 6,
+             'a literal given to a secret name': 'client_' + 'secret = "' + 'A1b2' * 5 + '"'}
+
+    def setUp(self):
+        super().setUp()
+        self.words('quokka\n')
+
+    def test_a_commit_hit_names_its_place(self):
+        path = 'settings/development.txt'
+        for what, value in self.KINDS.items():
+            with self.subTest(what):
+                repo = self.repo(what.replace(' ', '-'))
+                self.stage(repo, {path: f'clean\n{value}\n'})
+                code, lines = hook.commit_hook('pre-commit', [], repo=repo)
+                output = '\n'.join(lines)
+                self.assertEqual(code, 1)
+                self.assertIn(f'credential ({what}): {path}:2: [credential]', output)
+                self.assertNotIn(value, output)
+
+    def test_a_key_file_hit_names_its_file(self):
+        repo = self.repo()
+        self.stage(repo, {'deploy/server1.pem': 'clean\n'})
+        code, lines = hook.commit_hook('pre-commit', [], repo=repo)
+        self.assertEqual(code, 1)
+        self.assertIn('  credential (a file that holds keys by its name): new file: deploy/server1.pem', lines)
+
+    def test_a_path_that_is_itself_a_credential_stays_masked(self):
+        repo = self.repo()
+        self.stage(repo, {f'notes/{TOKEN}.txt': 'clean\n'})
+        code, lines = hook.commit_hook('pre-commit', [], repo=repo)
+        self.assertEqual(code, 1)
+        self.assertNotIn(TOKEN, '\n'.join(lines))
 
 
 class Interpreter(Box):

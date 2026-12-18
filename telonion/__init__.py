@@ -3,7 +3,7 @@ import hashlib
 import os
 
 NAME = 'Telonion'
-VERSION = '0.6.2'
+VERSION = '0.6.3'
 GUI_PORT = 31337
 
 

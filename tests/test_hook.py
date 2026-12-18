@@ -647,6 +647,36 @@ class Interpreter(Box):
         search = os.pathsep.join([os.path.join(self.box, 'tools'), os.path.dirname(plain)])
         self.assertEqual(hook.interpreter(search), plain)
 
+    def linked_environment(self):
+        """An environment as venv makes it, its python3 a chain of links that ends outside, reached by a linked bin."""
+        system = self.executable('system', 'bin', 'python3.12')
+        self.link(system, 'app', 'venv', 'bin', 'python3.12')
+        self.link('python3.12', 'app', 'venv', 'bin', 'python3')
+        open(os.path.join(self.box, 'app', 'venv', 'pyvenv.cfg'), 'w').close()
+        return self.link(os.path.join(self.box, 'app', 'venv', 'bin'), 'tools')
+
+    def test_a_linked_bin_directory_whose_python3_is_a_link_is_passed_over(self):
+        tools = self.linked_environment()
+        plain = self.executable('fallback', 'bin', 'python3')
+        search = os.pathsep.join([tools, os.path.dirname(plain)])
+        self.assertEqual(hook.interpreter(search), plain)
+
+    def test_a_python3_link_through_a_linked_bin_directory_is_passed_over(self):
+        linked = self.link(os.path.join(self.linked_environment(), 'python3'), 'links', 'python3')
+        self.assertTrue(hook._in_virtual_environment(linked))
+
+    def test_a_relative_link_is_read_from_the_directory_that_holds_it(self):
+        self.linked_environment()
+        inner = self.link(os.path.join('..', '..', 'app', 'venv', 'bin', 'python3'), 'opt', 'bin', 'python3')
+        self.link(os.path.dirname(inner), 'deep', 'er', 'tools')
+        self.assertTrue(hook._in_virtual_environment(os.path.join(self.box, 'deep', 'er', 'tools', 'python3')))
+
+    def test_a_linked_bin_directory_outside_one_keeps_its_path(self):
+        system = self.executable('system', 'bin', 'python3.12')
+        self.link('python3.12', 'system', 'bin', 'python3')
+        tools = self.link(os.path.dirname(system), 'tools')
+        self.assertEqual(hook.interpreter(tools), os.path.join(tools, 'python3'))
+
     def test_relative_links_through_a_virtual_environment_are_passed_over(self):
         system = self.executable('system', 'bin', 'python3')
         env = os.path.join(self.box, 'app', 'venv', 'bin', 'python3')

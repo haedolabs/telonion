@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from _helpers import Box
+from _helpers import TOKEN, Box
 from telonion import credits, hook, receipts, results
 from telonion.scan import FindingLimit, read_commit, read_push, read_words
 
@@ -58,6 +58,39 @@ class FindingLimits(Box):
         self.assertEqual(reading['private'], [])
         self.assertEqual(reading['finding_counts']['private_word'], 1)
         self.assertEqual(reading['finding_truncated'], ['private'])
+
+    def test_a_line_that_reaches_one_limit_keeps_its_other_finding(self):
+        for collect in (True, False):
+            with self.subTest(collect=collect), self.assertRaises(FindingLimit) as caught:
+                read_commit(self.r, read_words(self.r), staged=False, message=f'quokka {TOKEN}\nquokka later\n',
+                            collect=collect, finding_limit=1)
+            reading = caught.exception.reading
+            self.assertEqual(reading['finding_counts']['private_word'], 1)
+            self.assertEqual(reading['finding_counts']['credential'], 1)
+            self.assertEqual(reading['finding_truncated'], ['credential', 'private'])
+            self.assertEqual(len(reading['credentials']), int(collect))
+            self.assertNotIn(TOKEN, repr(reading))
+
+    def test_the_commit_hook_reports_a_credential_on_the_line_that_reaches_the_limit(self):
+        self.stage(self.r, {'notes.txt': f'quokka 0\nquokka {TOKEN}\nquokka 2\n'})
+        with patch.object(hook, 'LIMIT', 2):
+            code, lines = hook.commit_hook('pre-commit', [], repo=self.r)
+        output = '\n'.join(lines)
+        self.assertEqual(code, 1)
+        self.assertIn('  a GitHub ', output)
+        self.assertIn('A credential belongs in no commit', output)
+        self.assertNotIn('notes.txt:3', output)
+        self.assertNotIn(TOKEN, output)
+
+    def test_a_file_name_that_reaches_one_limit_keeps_its_other_findings(self):
+        os.remove(os.path.join(self.r, 'notes.txt'))
+        self.stage(self.r, {'quokka/id_rsa': 'clean\n'})
+        self.git(self.r, 'add', '-A')
+        with self.assertRaises(FindingLimit) as caught:
+            read_commit(self.r, read_words(self.r), finding_limit=1)
+        reading = caught.exception.reading
+        self.assertEqual(reading['finding_counts']['private_word'], 1)
+        self.assertEqual(reading['finding_counts']['credential'], 1)
 
     def test_credit_limit_accumulates_without_excerpt_collection(self):
         repo = self.repo('credit-history')

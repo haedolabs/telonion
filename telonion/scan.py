@@ -695,18 +695,28 @@ class _Reading:
         self.private, self.credentials, self.code = [], [], []
         self.counts = dict(private_word=0, credential=0, code_file=0, credit_line=0)
 
-    def _at_limit(self, kind):
-        count_name = dict(private='private_word', credential='credential', code='code_file', credit='credit_line')[kind]
-        if self.finding_limit is not None and self.counts[count_name] >= self.finding_limit:
-            self.truncated.add(kind)
+    def _stop_at_limit(self):
+        """Called once everything found in one line or name is recorded, so that reaching one kind's limit never hides
+        another kind found with it."""
+        if self.finding_limit is None:
+            return
+        reached = {kind for kind, name in (('private', 'private_word'), ('credential', 'credential'),
+                                           ('code', 'code_file')) if self.counts[name] >= self.finding_limit}
+        if reached:
+            self.truncated |= reached
             raise FindingLimit(self.finish())
 
     def look(self, where, text, key, *, withhold=False):
+        if self._record(where, text, key, withhold):
+            self._stop_at_limit()
+
+    def _record(self, where, text, key, withhold=False):
+        """Record what a line holds. True when it held anything new."""
         private = self.words is not None and ('p', key) not in self.seen and self.words.spans(text)
         what = credential_spans(text)[0]
         credential = what and ('c', key) not in self.seen
         if not (private or credential):
-            return
+            return False
         where = self.clean(where)
         excerpt = '[credential]' if withhold else _excerpt(self.clean(text))
         if private:
@@ -714,30 +724,28 @@ class _Reading:
             self.counts['private_word'] += 1
             if self.collect:
                 self.private.append((where, excerpt))
-            self._at_limit('private')
         if credential:
             self.seen.add(('c', key))
             self.counts['credential'] += 1
             if self.collect:
                 self.credentials.append((where, what, excerpt))
-            self._at_limit('credential')
+        return True
 
     def look_name(self, where, name):
         """A file that is added or renamed: its name, and what the name says it holds or does."""
-        self.look(where, name, ('name', name))
+        self._record(where, name, ('name', name))
         if key_file(name) and ('k', name) not in self.seen:
             self.seen.add(('k', name))
             self.counts['credential'] += 1
             if self.collect:
                 self.credentials.append((self.clean(where), 'a file that holds keys by its name',
                                          _excerpt(self.clean(name))))
-            self._at_limit('credential')
         if unapproved_code(name, self.allow_code) and ('r', name) not in self.seen:
             self.seen.add(('r', name))
             self.counts['code_file'] += 1
             if self.collect:
                 self.code.append((self.clean(where), _excerpt(self.clean(name))))
-            self._at_limit('code')
+        self._stop_at_limit()
 
     def look_message(self, where, body, key):
         inside_key = False

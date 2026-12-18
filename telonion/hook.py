@@ -20,20 +20,24 @@ CHAINED = 'pre-push.chained'                       # a repository's own pre-push
 TRANSFER_HOLD = 'the separate upload hook has no destination approval'
 LAUNCHER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'bin', 'telonion')
 def _in_virtual_environment(path):
+    """Whether `path`, or any link it passes through, is in a virtual environment. An environment's own python3 is
+    usually a link out of it, so a linked directory is resolved apart from the file: resolving both at once would skip
+    the environment."""
     seen = set()
     for _ in range(40):
         path = os.path.abspath(path)
         if path in seen:
             return False
         seen.add(path)
+        folder = os.path.realpath(os.path.dirname(path))
         if any(os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(candidate)), 'pyvenv.cfg'))
-               for candidate in (path, os.path.realpath(path))):
+               for candidate in (path, os.path.join(folder, os.path.basename(path)), os.path.realpath(path))):
             return True
         try:
             target = os.readlink(path)
         except OSError:
             return False
-        path = target if os.path.isabs(target) else os.path.join(os.path.dirname(path), target)
+        path = os.path.join(folder, target)
     return False
 
 

@@ -12,7 +12,7 @@ import threading
 import webbrowser
 
 from . import short_path
-from .extension import STOP_HEADER, origin, window_path
+from .extension import STOP_HEADER, WINDOW_HEADER, origin, window_identity, window_path
 from .policy import PolicyRepository, read_policy
 from .reveal import NativeViewer
 from .scan import GitError
@@ -43,6 +43,7 @@ class Window(ThreadingHTTPServer):
             self.policy_repo, _ = PolicyRepository.locate(repo, folders)
             self.repo = self.policy_repo.root
             self.page_path = window_path(self.repo)
+            self.identity = window_identity(self.policy_repo)
             self.viewer = NativeViewer(self.policy_repo) if sys.platform == 'darwin' else None
             self.form_token = secrets.token_hex(32)
             self.template = Template((UI / 'page.html').read_text(encoding='utf-8'))
@@ -90,7 +91,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def reply(self, status, body=b'', mime='text/plain; charset=utf-8'):
+    def reply(self, status, body=b'', mime='text/plain; charset=utf-8', headers=()):
         if isinstance(body, str):
             body = body.encode('utf-8')
         self.send_response(status)
@@ -102,6 +103,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'self'; "
                          "font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -118,7 +121,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ('/', self.server.page_path):
             self.reply(200, self.server.page(), 'text/html; charset=utf-8')
         elif self.path == self.server.page_path + '/menu':
-            self.reply(200, json.dumps(self.server.menu()), 'application/json')
+            self.reply(200, json.dumps(self.server.menu()), 'application/json',
+                       [(WINDOW_HEADER, self.server.identity)])
         elif self.path in ASSETS:
             path, mime = ASSETS[self.path]
             self.reply(200, path.read_bytes(), mime)

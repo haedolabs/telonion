@@ -13,9 +13,11 @@ import tempfile
 from . import VERSION, fingerprint
 from .destinations import publish_repository
 from .hook import LAUNCHER, PY
+from .policy import PolicyRepository
 from .scan import GitError, repository_root
 
 STOP_HEADER = 'X-Telonion-Control'
+WINDOW_HEADER = 'X-Telonion-Window'
 LOGIN_ITEM = 'com.haedolabs.telonion'
 HUB_STATE = Path('~/Library/Application Support/LocalModels')
 
@@ -27,6 +29,11 @@ def origin(port):
 def window_path(repo):
     """A GUI for another worktree on the same port cannot answer the registered menu or page."""
     return '/repository/' + fingerprint(repo)
+
+
+def window_identity(repository):
+    """This version and this exact checkout. The address depends on the path alone, which a later checkout can reuse."""
+    return fingerprint(VERSION, repr(repository))
 
 
 def _directory_identity(repo):
@@ -141,11 +148,12 @@ def _write_login(path, data):
 def _validate_registration(manifest, repo, port):
     """Bind recovery to the registered loopback page and the original directory identity."""
     url = origin(port) + window_path(repo)
-    run = manifest.get('run', {})
-    command = run.get('command', [])
-    if (manifest.get('open') != url or manifest.get('menu') != url + '/menu' or run.get('verbs') != ['start']
+    run = manifest.get('run')
+    command = run.get('command') if isinstance(run, dict) else None
+    if (manifest.get('open') != url or manifest.get('menu') != url + '/menu'
+            or not isinstance(command, list) or run.get('verbs') != ['start']
             or len(command) < 7 or command[-5:] != ['extension', '-C', repo, '--port', str(port)]):
-        raise GitError('the registered GUI manifest is not valid for this repository')
+        raise GitError('the registered GUI manifest is for another path or port, or is not valid')
     identity = manifest.get('repository')
     if not os.path.lexists(repo):
         if not isinstance(identity, dict):
@@ -159,18 +167,34 @@ def _validate_registration(manifest, repo, port):
         raise GitError('the registered checkout has been replaced')
 
 
+def _running(repo, port):
+    """Whether the window on the port is the one a start would open."""
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    try:
+        conn.request('GET', window_path(repo) + '/menu')
+        served = conn.getresponse().getheader(WINDOW_HEADER)
+        return served == window_identity(PolicyRepository.locate(repo)[0])
+    except (http.client.HTTPException, OSError):
+        return False
+    finally:
+        conn.close()
+
+
 def _start(repo, port):
+    """Start the window in the background. Return False if it was already running, from a login or an earlier start."""
     child = subprocess.Popen([sys.executable, LAUNCHER, 'gui', '-C', repo, '--port', str(port), '--no-open'],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              start_new_session=True)
     with child.stdout as pipe:
         expected = f'Telonion GUI: {origin(port)}/\n'.encode()
         if select.select([pipe], [], [], 10)[0] and pipe.readline(256) == expected:
-            return
+            return True
     if child.poll() is None:
         child.terminate()
     child.wait()
-    raise GitError('the GUI could not start; check the registered repository and port')
+    if _running(repo, port):
+        return False
+    raise GitError('the GUI could not start; stop any earlier GUI still open, or check the registered path and port')
 
 
 def _run(path, repo, port):
@@ -234,6 +258,8 @@ def extension(action, repo, port):
     elif action == 'run':
         return _run(path, root, port)
     else:
-        _start(root, port)
-        print('Telonion GUI started.')
+        manifest = _existing(path)
+        if manifest is not None:
+            _validate_registration(manifest, root, port)
+        print('Telonion GUI started.' if _start(root, port) else 'Telonion GUI is already running.')
     return 0

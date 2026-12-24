@@ -1,4 +1,5 @@
 """Register the GUI with the local hub's version 1 extension protocol."""
+from contextlib import suppress
 import http.client
 import json
 import os
@@ -207,14 +208,25 @@ def _run(path, repo, port):
     return serve(repo, port, False)
 
 
+def _stop_paths(repo):
+    """The paths a stop can mean by REPO: the path as given and then with its links followed, all that is left of a
+    checkout that moved, and the root of the repository there, which a start would open."""
+    paths = [repo]
+    with suppress(GitError, OSError):  # a deleted current folder has no path of its own
+        paths.append(os.path.realpath(repo))
+        _, env = publish_repository(repo)
+        paths.append(repository_root(repo, env))
+    return list(dict.fromkeys(paths))
+
+
 def _stop(repo, port):
+    """Stop the window for this path. Return False if the port answers for another one."""
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
     try:
         conn.request('POST', window_path(repo) + '/stop', headers={STOP_HEADER: 'stop'})
-        if conn.getresponse().status != 204:
-            raise GitError('the GUI for this repository did not accept the stop request')
+        return conn.getresponse().status == 204
     except ConnectionRefusedError:
-        pass  # already stopped
+        return True  # already stopped
     except (http.client.HTTPException, OSError):
         raise GitError('the GUI could not be reached') from None
     finally:
@@ -238,11 +250,15 @@ def extension(action, repo, port):
         raise GitError('the extension needs a fixed port from 1 to 65535')
     if action == 'stop':
         manifest = _existing(path)
+        paths = _stop_paths(repo)
         if manifest is not None:
+            repo = next((p for p in paths if manifest.get('open') == origin(port) + window_path(p)), paths[-1])
             _validate_registration(manifest, repo, port)
+            paths = [repo]
         elif not os.path.isdir(repo):
             raise GitError('the registered GUI manifest is unavailable')
-        _stop(repo, port)
+        if not any(_stop(p, port) for p in paths):
+            raise GitError('the GUI for this repository did not accept the stop request')
         print('Telonion GUI stopped.')
         return 0
     _, env = publish_repository(repo)

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -77,6 +78,47 @@ class NativeTerms(Box):
                                  stderr=subprocess.DEVNULL)
         reveal.deliver(child, self.repo_dir)
         self.assertEqual(child.returncode, 0)
+
+    def test_the_viewer_is_built_again_once_its_files_are_cleared(self):
+        built = []
+
+        def compiler(command, **_):
+            if '-o' in command:
+                built.append(Path(command[-1]))
+                built[-1].write_text('#!/bin/sh\n')
+                built[-1].chmod(0o700)
+
+        def reveal_terms():
+            viewer.open()
+            if child := viewer.child:
+                child.wait(timeout=10)
+            return built[-1]
+
+        viewer = reveal.NativeViewer(self.repo_dir)
+        self.addCleanup(viewer.close)
+        with patch.object(reveal.subprocess, 'run', compiler):
+            binary = reveal_terms()
+            self.assertEqual(reveal_terms(), binary, 'a complete viewer is used again')
+            for cleared in ('Telonion.app/Contents/MacOS/Telonion', 'Telonion.app', ''):
+                with self.subTest(cleared=cleared):
+                    earlier, path = binary, binary.parents[3] / cleared
+                    shutil.rmtree(path) if path.is_dir() else path.unlink()
+                    with patch.object(reveal.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'swiftc')):
+                        with self.assertRaises(GitError):
+                            viewer.open()
+                    binary = reveal_terms()
+                    self.assertNotEqual(binary, earlier)
+                    self.assertTrue((binary.parents[1] / 'Info.plist').is_file())
+                    self.assertFalse(earlier.parents[3].exists(), 'the earlier folder is removed')
+                    self.assertEqual(reveal_terms(), binary)
+            info = binary.parents[1] / 'Info.plist'
+            described = info.read_bytes()
+            info.unlink()
+            with patch.object(reveal.subprocess, 'run', side_effect=AssertionError('the program is still there')):
+                self.assertEqual(reveal_terms(), binary)
+            self.assertEqual(info.read_bytes(), described)
+        viewer.close()
+        self.assertFalse(binary.parents[3].exists())
 
     @unittest.skipUnless(sys.platform == 'darwin', 'AppKit and LocalAuthentication on macOS')
     def test_native_gate_requires_authentication_and_focus_and_cannot_reopen(self):

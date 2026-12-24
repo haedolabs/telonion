@@ -38,17 +38,19 @@ class Registered(Box):
             with suppress(extension.GitError):
                 extension._stop(repo, port)
 
-    def command(self, action, repo=None):
-        return subprocess.run([sys.executable, BIN, 'extension', action, '-C', repo or self.repo_dir,
-                               '--port', str(self.port)], cwd=self.box, capture_output=True, text=True, timeout=30)
+    def command(self, action, repo=None, folder=None):
+        """The command for one repository, the test's own by default, or given no path in the folder it runs in."""
+        selected = [] if repo is None and folder else ['-C', self.repo_dir if repo is None else repo]
+        return subprocess.run([sys.executable, BIN, 'extension', action, *selected, '--port', str(self.port)],
+                              cwd=folder or self.box, capture_output=True, text=True, timeout=30)
 
-    def passes(self, action, repo=None):
-        result = self.command(action, repo)
+    def passes(self, action, repo=None, folder=None):
+        result = self.command(action, repo, folder)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def refuses(self, action, reason, repo=None):
-        result = self.command(action, repo)
+    def refuses(self, action, reason, repo=None, folder=None):
+        result = self.command(action, repo, folder)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn(reason, result.stderr)
         self.assertNotIn('Traceback', result.stderr)
@@ -71,6 +73,7 @@ class Start(Registered):
         os.rename(self.repo_dir, os.path.join(self.box, 'original'))
         self.repo()
         self.refuses('start', 'the registered checkout has been replaced')
+        self.refuses('stop', 'the registered checkout has been replaced', 'repo/')
         shutil.rmtree(self.repo_dir)
         os.mkdir(self.repo_dir)
         self.git(self.box, 'init', '-q')               # the folder now belongs to the repository around it
@@ -118,13 +121,12 @@ class Start(Registered):
         self.passes('stop')
         self.assertClosed()
 
-    def test_start_fails_when_something_else_answers_on_the_port(self):
+    def test_start_and_stop_fail_when_something_else_answers_on_the_port(self):
         class Answers(BaseHTTPRequestHandler):
             def do_GET(self):
                 self.wfile.write(self.server.answer)
 
-            def do_POST(self):
-                self.send_error(404)
+            do_POST = do_GET
 
             def log_message(self, format, *args):
                 pass
@@ -138,6 +140,7 @@ class Start(Registered):
                                       b'HTTP/1.0 200 OK\r\nX-Telonion-Window: 1\r\n\r\n{"menu": 1}'):
                     with self.subTest(answer=server.answer):
                         self.refuses('start', 'the GUI could not start')
+                        self.refuses('stop', 'the GUI ')
             finally:
                 server.shutdown()
                 thread.join()
@@ -152,6 +155,86 @@ class Start(Registered):
             for action in ('start', 'stop', 'run'):
                 with self.subTest(run=run, action=action):
                     self.refuses(action, 'is not valid')
+        self.assertClosed()
+
+
+class Stop(Registered):
+    def test_stop_accepts_the_paths_that_start_does(self):
+        source = os.path.join(self.repo_dir, 'src')
+        os.mkdir(source)
+        os.symlink(self.repo_dir, os.path.join(self.box, 'link'))
+        other_case = [('REPO', None)] if os.path.isdir(os.path.join(self.box, 'REPO')) else []
+        for registered in (True, False):
+            self.passes('install' if registered else 'remove')
+            for repo, folder in [('repo/', None), ('link/src', None), (None, source)] + other_case:
+                with self.subTest(registered=registered, repo=repo, folder=folder):
+                    self.assertIn('started', self.passes('start', repo, folder).stdout)
+                    self.passes('stop', repo, folder)
+                    self.assertClosed()
+
+    def test_stop_finds_a_moved_checkout_by_its_old_path(self):
+        os.symlink(self.box, os.path.join(self.box, 'link'))
+        self.passes('install')
+        self.passes('start')
+        os.rename(self.repo_dir, os.path.join(self.box, 'moved'))
+        self.refuses('stop', 'another path or port', 'moved')
+        self.passes('stop', 'link/repo/')
+        self.assertClosed()
+
+    def test_stop_reaches_a_window_by_its_own_path_whatever_is_there_now(self):
+        self.repo_dir = self.repo('work/app')
+        work = os.path.dirname(self.repo_dir)
+
+        def folder_above_became_a_link():
+            os.rename(work, work + '-moved')
+            os.symlink(work + '-moved', work)
+
+        def folder_belongs_to_the_repository_around_it():
+            shutil.rmtree(os.path.join(self.repo_dir, '.git'))
+            self.git(self.box, 'init', '-q')
+
+        for change in (folder_above_became_a_link, folder_belongs_to_the_repository_around_it):
+            with self.subTest(change=change.__name__):
+                if os.path.islink(work):
+                    os.unlink(work)
+                    os.rename(work + '-moved', work)
+                self.passes('start')
+                change()
+                self.passes('stop')
+                self.assertClosed()
+
+    def test_stop_leaves_the_window_open_for_any_other_path(self):
+        other = self.repo('other')
+        os.mkdir(os.path.join(other, 'src'))
+        os.symlink(os.path.join(other, 'src'), os.path.join(self.repo_dir, 'link'))
+        for registered in (True, False):
+            self.passes('install' if registered else 'remove')
+            self.assertIn('started', self.passes('start').stdout)
+            for repo, folder in ((other, None), (os.path.join(self.repo_dir, 'link', '..'), None), (None, self.box),
+                                 ('repo/gone', None), ('', self.repo_dir)):
+                with self.subTest(registered=registered, repo=repo, folder=folder):
+                    self.refuses('stop', 'Telonion: ', repo, folder)
+                    self.assertTrue(extension._running(self.repo_dir, self.port))
+            self.passes('stop')
+
+
+    def test_stop_from_a_deleted_folder_needs_the_full_path(self):
+        def stop(*selected):
+            folder = os.path.join(self.box, 'deleted')
+            os.mkdir(folder)
+            return subprocess.run(['/bin/sh', '-c', 'rmdir "$PWD" && exec "$@"', 'sh', sys.executable, BIN, 'extension',
+                                   'stop', *selected, '--port', str(self.port)],
+                                  cwd=folder, capture_output=True, text=True, timeout=30)
+
+        self.passes('install')
+        self.passes('start')
+        for selected in ((), ('-C', 'src')):
+            self.assertIn('another path or port', stop(*selected).stderr)
+        self.passes('remove')
+        os.rename(self.repo_dir, os.path.join(self.box, 'moved'))
+        os.mkdir(self.repo_dir)
+        result = stop('-C', self.repo_dir)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertClosed()
 
 

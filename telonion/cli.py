@@ -778,8 +778,8 @@ def main(argv, *, standalone=False):
         p.print_help()
         return 2
     recovery = a.command == 'extension' and a.action == 'stop'
-    explicit = [] if recovery else ([a.C] if getattr(a, 'C', None) is not None else [])
-    if any(not path or not os.path.isdir(path) for path in explicit):
+    explicit = [a.C] if getattr(a, 'C', None) is not None else []
+    if any(not path or not (recovery or os.path.isdir(path)) for path in explicit):
         if a.command == 'check' and a.json:
             if a.directory is not None:
                 return _directory_result(incomplete('invalid_arguments'), [], True)

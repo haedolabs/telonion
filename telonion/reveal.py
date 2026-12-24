@@ -52,15 +52,19 @@ def _environment():
     return {'HOME': os.path.expanduser('~'), 'TMPDIR': tempfile.gettempdir(), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
 
 
+def write_info(path):
+    with path.open('wb') as info:
+        plistlib.dump(dict(CFBundleExecutable='Telonion', CFBundleIdentifier='com.haedolabs.telonion.terms',
+                           CFBundleName='Telonion', CFBundleDisplayName='Telonion™', CFBundlePackageType='APPL',
+                           LSUIElement=True, NSHighResolutionCapable=True), info)
+
+
 def build_viewer(folder):
     """Build only the shipped source, in the server's private directory. No list data participates in the build."""
     contents = Path(folder, 'Telonion.app', 'Contents')
     binary = contents / 'MacOS' / 'Telonion'
     binary.parent.mkdir(parents=True)
-    with (contents / 'Info.plist').open('wb') as info:
-        plistlib.dump(dict(CFBundleExecutable='Telonion', CFBundleIdentifier='com.haedolabs.telonion.terms',
-                           CFBundleName='Telonion', CFBundleDisplayName='Telonion™', CFBundlePackageType='APPL',
-                           LSUIElement=True, NSHighResolutionCapable=True), info)
+    write_info(contents / 'Info.plist')
     quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                  env=_environment(), cwd=folder, check=True)
     subprocess.run(['/usr/bin/xcode-select', '-p'], timeout=5, **quiet)
@@ -81,14 +85,19 @@ class NativeViewer:
         with self.lock:
             if self.child is not None and self.child.poll() is None:
                 return
-            if self.folder is None:
+            # macOS clears files left unused in the temporary folder for a few days, Info.plist sooner than the program.
+            if self.folder is None or not self.binary.is_file():
                 folder = tempfile.TemporaryDirectory(prefix='telonion-view-')
                 try:
-                    self.binary = build_viewer(folder.name)
+                    binary = build_viewer(folder.name)
                 except (OSError, subprocess.SubprocessError) as error:
                     folder.cleanup()
                     raise GitError("The native viewer could not be built. It needs Apple’s Command Line Tools.") from error
-                self.folder = folder
+                earlier, self.folder, self.binary = self.folder, folder, binary
+                if earlier is not None:
+                    earlier.cleanup()
+            elif not (info := self.binary.parents[1] / 'Info.plist').is_file():
+                write_info(info)
             self.child = subprocess.Popen([str(self.binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=subprocess.DEVNULL, cwd=self.folder.name, env=_environment(),
                                           start_new_session=True)

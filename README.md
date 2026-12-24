@@ -39,7 +39,7 @@ bin/telonion words --lint --json -C ~/code/app
 bin/telonion status ~/code/*               # hook health and destination rules
 ```
 
-`bin/telonion gui -C ~/code/app` shows the repository’s **Blocked** and **Permitted** rules at `http://127.0.0.1:31337/`. Reload to see changes. To open the same view from Local Models Hub, run `bin/telonion extension install -C ~/code/app` and choose **Start** in the hub.
+`bin/telonion gui -C ~/code/app` shows the repository’s **Blocked** and **Permitted** rules at `http://127.0.0.1:31337/`. Reload to see changes. To open the same view from Local Models Hub, run `bin/telonion extension install -C ~/code/app` and choose **Start** in the hub. On macOS, the window then starts at each login.
 
 On macOS, choose **Reveal terms** and use Touch ID or your Mac password to see private-word patterns and `allow:` exceptions. They appear only in a native window. Switching away closes it.
 

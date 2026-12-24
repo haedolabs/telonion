@@ -682,9 +682,12 @@ def main(argv, *, standalone=False):
     g.set_defaults(run=cmd_gui)
     e = sub.add_parser('extension', help='register the policy view with Local Models Hub or control its local server',
                        description='Register one repository window for the hub dashboard and menu-bar app. '
-                                   'Choose Start in the hub to launch the registered window.')
-    e.add_argument('action', choices=('install', 'remove', 'start', 'stop'),
-                   help='register or unregister the extension, or start or stop the selected GUI')
+                                   'Choose Start in the hub to launch the registered window. '
+                                   'On macOS, install also adds a login item that starts it at each login, '
+                                   'and remove deletes that item.')
+    e.add_argument('action', choices=('install', 'remove', 'start', 'stop', 'run'),
+                   help='register or unregister the extension, start or stop the selected GUI, '
+                        'or run the registered one in the foreground')
     _repository_argument(e)
     e.add_argument('--port', type=int, default=GUI_PORT, help='fixed loopback port (default: %(default)s)')
     e.set_defaults(run=cmd_extension)
